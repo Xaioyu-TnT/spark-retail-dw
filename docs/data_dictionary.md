@@ -17,13 +17,13 @@
 
 **字段约定**
 
-- 金额：源数据为 `double`，入仓后统一转 `decimal(12,2)`，避免浮点累加误差
+- 金额：ODS 与 DWD 都存 `double`；到 DWS 汇总时才 CAST 为 `decimal(18,2)`，避免浮点累加误差。DWD 仍是 double，属已知技术债
 - 日期：全部为 `yyyy-MM-dd` 字符串，入仓转 `date`
 - 主键：订单明细的主键是 `(order_id, item_id)`，不是 `order_id`
 
 ## 2. 分层产物
 
-### 2.1 ODS（贴源，分区 = order_date）
+### 2.1 ODS（贴源，不分区，单文件全量）
 
 | 表 | 行数 | 分区 | 字段 |
 |---|---|---|---|
@@ -52,8 +52,7 @@
 | order_status | string | 订单状态 | orders |
 | quantity | int | 数量 | order_items |
 | unit_price | double | 单价 | order_items |
-| **amount** | **decimal(12,2)** | 金额 = quantity × unit_price | 计算列 |
-| **age_group** | **string** | 年龄段 18-25 / 26-35 / 36-45 / 46+ | users.age 派生 |
+| **amount** | **double** | 金额 = quantity × unit_price | 计算列（DWS 汇总时 CAST 为 decimal） |
 | order_date | date | 订单日期（**分区键**） | orders |
 
 ### 2.3 DWS（汇总层，分区 = order_date）
@@ -92,7 +91,7 @@
 1. **取消单要不要算 GMV**：不算。题目若未说明，需主动确认——这是「口径对齐」的典型场景。
 2. **明细行数 ≠ 订单数**：`dwd_order_detail` 是明细粒度，统计订单数必须 `COUNT(DISTINCT order_id)`。
 3. **留存的分母**：新用户按「首单日」定义，不是「注册日」——本项目数据没有注册行为表，只能用首单日。
-4. **金额精度**：全程 `decimal(12,2)`，只在展示时格式化；用 `double` 累加会出现 0.01 级误差。
+4. **金额精度**：DWS/ADS 用 `decimal(18,2)`；ODS/DWD 存 `double`，累加会出现 0.01 级误差——这是待修项。
 
 ## 4. 分区与增量约定
 

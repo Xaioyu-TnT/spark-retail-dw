@@ -19,10 +19,10 @@
 ## 2. 架构
 
 ```
-数据源 CSV ──► ODS（原样入湖，按 order_date 分区）
+数据源 CSV ──► ODS（原样入湖，不分区，单文件全量）
                  │ 5 表 join（事实 + 维度）
                  ▼
-             DWD（明细宽表：decimal 金额、年龄段维度）
+             DWD（明细宽表：按 order_date 分 90 个日分区）
                  │ 按维度聚合
                  ▼
              DWS（品类×日 / 用户×日 / 年龄段×日）
@@ -73,7 +73,7 @@ python jobs/dashboard.py
 .
 ├─ jobs/
 │  ├─ gen_data.py        生成 5 张业务表
-│  ├─ etl_full_v2.py     v2 全量构建（decimal 金额 + 年龄段）
+│  ├─ etl_full_v2.py     v2 全量构建
 │  ├─ etl_incr.py        按日增量 + 动态分区覆盖
 │  ├─ skew_demo.py       倾斜实验（分区行数 + 加盐）
 │  ├─ gen_realistic.py   生成真实分布零售数据
