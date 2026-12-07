@@ -1,0 +1,35 @@
+## 可用的表
+
+### ods_orders（100,000 行）
+说明：订单主表，一行一个订单。order_status 取值 paid / cancel / refund
+字段：order_id INTEGER, user_id INTEGER, order_date DATE, order_status VARCHAR
+
+### ods_order_items（200,008 行）
+说明：订单明细，一行 = 一个订单里的一个商品。金额 = quantity * unit_price
+字段：item_id INTEGER, order_id INTEGER, product_id INTEGER, quantity INTEGER, unit_price DOUBLE
+
+### ods_users（20,000 行）
+说明：用户维表，一人一行，age 用于年龄段分布，region_id 关联地区
+字段：user_id INTEGER, user_name VARCHAR, gender VARCHAR, age INTEGER, region_id INTEGER, reg_date DATE
+
+### ods_products（200 行）
+说明：商品维表，一商品一行，category 为品类（共 6 类）
+字段：product_id INTEGER, product_name VARCHAR, category VARCHAR, price DOUBLE
+
+### ods_region（6 行）
+说明：地区维表，6 行，region_id 关联
+字段：region_id INTEGER, region_name VARCHAR
+
+### dwd_order_detail（120,322 行）
+说明：DWD 明细宽表，已 join 好订单/明细/商品/用户/地区；含 category、region_name、amount（= quantity*unit_price）；只含 paid 订单
+字段：order_id INTEGER, item_id INTEGER, user_id INTEGER, product_id INTEGER, category VARCHAR, region_name VARCHAR, order_status VARCHAR, quantity INTEGER, unit_price DOUBLE, amount DOUBLE, order_date DATE
+
+数据范围：order_date 从 2026-01-01 到 2026-03-31（共 90 天）；用户 age 在 18~60 之间。
+
+业务口径：
+1. GMV = SUM(quantity * unit_price)，且只统计 order_status = 'paid' 的订单。
+   若用 dwd_order_detail，它已过滤 paid 且已有 amount 列，直接 SUM(amount) 即可。
+2. 订单数用 COUNT(DISTINCT order_id)，不能用 COUNT(*)，因为明细表是多行一单。
+3. 用户数用 COUNT(DISTINCT user_id)。
+4. 品类共 6 个，地区共 6 个，年龄段分 18-25 / 26-35 / 36-45 / 46+ 四段。
+5. 只写 SELECT 查询，不要写 DDL/DML。
