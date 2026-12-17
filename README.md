@@ -1,7 +1,10 @@
-# 电商与零售离线数仓（Spark + Docker）
+# 电商与零售数仓（Spark 离线 + Flink 实时）
 
 基于 Apache Spark 3.5 的离线数据仓库实践：按 **ODS → DWD → DWS → ADS** 四层建模，
 覆盖分区设计、增量处理、数据倾斜调优、任务调度与可视化。
+
+另补了一条 **MySQL CDC → Kafka → Flink** 的实时链路，用 90 天流批对账验证：
+实时 GMV = 离线 GMV = **931,323,579.76**。
 
 ![数据看板](docs/dashboard.png)
 
@@ -15,6 +18,7 @@
 | 真实规模数据 | 54.8 万行零售交易，含取消单/负数量/空客户号 | 清洗后 52.96 万行，产出 RFM |
 | 调度 | cron 每日 02:00 + 日志轮转 | 单次执行 8.2 秒，返回码 0 |
 | 可视化 | ADS 同步 MySQL → matplotlib 六宫格 | 6 张图，PNG 直出 |
+| 实时链路 | Flink CDC → Kafka → Flink SQL 双流 join、过滤 `paid`、按日聚合 | 90 天 GMV **931,323,579.76**，与离线一致 |
 
 ## 2. 架构
 
@@ -34,7 +38,20 @@
              可视化看板
 ```
 
-血缘图见 `docs/lineage.png`，完整项目复盘见 `docs/项目复盘.docx`。
+实时链路：
+
+```
+MySQL 8.0（demo_db：ods_orders 100,000 / ods_order_items 200,008）
+      │ Flink CDC 3.4.0（读 binlog）
+      ▼
+Kafka（ods_orders_cdc / ods_order_items_cdc）
+      │ Flink SQL（debezium-json）：双流 join，过滤 paid，按 order_date 聚合
+      ▼
+日 GMV（print） ── 流批对账 ──► 离线 DWD 重算 GMV = 931,323,579.76（一致）
+```
+
+血缘图见 `docs/lineage.png`，完整项目复盘见 `docs/项目复盘.docx`；
+实时链路的启动命令、8 个坑和对账方式见 [`stream/README.md`](stream/README.md)。
 
 ## 3. 快速开始
 
@@ -65,6 +82,9 @@ python jobs/etl_real.py
 # 8. 同步到 MySQL 并出看板
 python jobs/prep_bi.py
 python jobs/dashboard.py
+
+# 9. 实时链路（MySQL CDC → Kafka → Flink，步骤见 stream/README.md）
+#    三个 SQL 在 stream/ 下：cdc_kafka.sql / cdc_order_items.sql / gmv_job.sql
 ```
 
 ## 4. 目录
@@ -82,8 +102,10 @@ python jobs/dashboard.py
 │  ├─ prep_bi.py         ADS → MySQL
 │  └─ dashboard.py       看板出图
 ├─ scripts/run_daily.sh  每日调度脚本（cron 调用）
-├─ docs/                 看板图、血缘图、项目复盘
-└─ docker-compose.yml    MySQL + MinIO
+├─ stream/               实时链路：MySQL CDC → Kafka → Flink（见 stream/README.md）
+├─ ai/                   自然语言取数层（Text2SQL，见 ai/README.md）
+├─ docs/                 看板图、血缘图、项目复盘、数据质量与调度说明
+└─ docker-compose.yml    MySQL 8.0 + MinIO
 ```
 
 ## 5. 关键设计说明
@@ -171,9 +193,27 @@ check_quality（SSH 回宿主机，5 条断言，9s）
 | 找不到 SSH 任务节点 | 该发行版节点列表没有 SSH | SHELL 节点 + 容器内 ssh 命令 |
 | 任务 1 秒失败 exit 127 | 长命令被折行，第二行当命令执行 | 配 `~/.ssh/config` 别名，命令收成一行 |
 | 节点面板置灰 | 工作流上线后背锁定 | 下线 → 编辑 → 保存 → 重新上线 |
-## 8. 已知限制
+
+## 8. 实时链路（MySQL CDC → Kafka → Flink）
+
+在离线数仓之外补的实时链路：MySQL 8.0 的 `ods_orders` / `ods_order_items` 经 Flink CDC
+读 binlog 写入 Kafka，再由 Flink SQL 双流 join、过滤 `paid`、按 `order_date` 聚合日 GMV。
+
+| 项 | 结果 |
+|---|---|
+| 源数据 | `ods_orders` 100,000 行；`ods_order_items` 200,008 行 |
+| 实时结果 | 90 天 GMV 合计 **931,323,579.76** |
+| 流批对账 | 与离线 DWD 重算的 GMV 一分不差 |
+| 踩坑 | 8 条（MySQL 8.4 / 认证插件 / UTC 时区 / slot / checkpoint / 重复快照等） |
+
+启动步骤、文件说明、8 个坑见 [`stream/README.md`](stream/README.md)，三个 Flink SQL
+在 `stream/` 目录下，源库 DDL 与复核 SQL 也放在那里。
+
+## 9. 已知限制
 
 - 模拟业务数据为均匀随机分布，品类占比接近 18%；真实零售数据（`etl_real.py`）才体现长尾。
 - 运行在 local 模式，未验证 YARN/K8s 提交；多任务依赖调度未接入（可用 DolphinScheduler 替换 cron）。
+- 实时链路目前是 MVP：sink 为 print，尚未拆 DWD / DWS / ADS 分层；按日连续聚合而非事件时间窗口，
+  当前为快照回放验证，真实在线流还需 watermark / 窗口与迟到处理。
 - 零售数据集为「UCI Online Retail schema 的同分布合成数据」：公开数据集下载受限（约 10 KB/s
   且不支持断点续传，30 分钟未取到完整包），故用幂律分布 + 季节波动模拟，ETL 可直接切真实文件。
