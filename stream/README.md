@@ -12,8 +12,9 @@
 |---|---|---|
 | ODS | Kafka `ods_orders_cdc` / `ods_order_items_cdc` | 100,000 / 200,008 行 |
 | DWD | Kafka `dwd_order_detail`（upsert-kafka，PK `order_id,item_id`） | 120,322 行；`SUM(amount)` = **931,323,579.76**；90 个日期 |
+| DWD（MySQL） | `rt_dw.dwd_order_detail`（JDBC sink，upsert） | 120,322 行；`SUM(amount)` = **931,323,579.76** |
 | DWS | Kafka `dws_daily_gmv`（upsert-kafka，PK `dt`） | 最终 90 个 `dt`；逐日 GMV 合计 **931,323,579.76** |
-| ADS | print（日 GMV） | 最终 90 个日值；合计 **931,323,579.76** |
+| ADS | print + `rt_dw.ads_daily_gmv`（JDBC sink） | 最终 90 个日值；合计 **931,323,579.76**；与 DWD 逐日差异 0 |
 | 源库复核 | MySQL `verify.sql` | 90 天日 GMV 与 DWS 逐日一致；最大浮点差 2.8e-08 |
 
 一个数字同时验证了四件事：没有丢数、没有重复、join 口径正确、聚合口径正确。
@@ -28,9 +29,11 @@ Kafka ODS：ods_orders_cdc / ods_order_items_cdc
       │  stream/dwd_order_detail.sql：双流 join、WHERE paid、amount = quantity * unit_price
       ▼
 Kafka DWD：dwd_order_detail（120,322 行；upsert-kafka，PK order_id,item_id）
+      ├──► MySQL DWD：rt_dw.dwd_order_detail（JDBC sink，120,322 行）
+      │
       │  stream/dws_ads_daily_gmv.sql：GROUP BY order_date，SUM(amount)
       ├──► Kafka DWS：dws_daily_gmv（90 个 dt；upsert-kafka，PK dt）
-      └──► ADS：print 日 GMV（最终 90 天，合计 931,323,579.76）
+      └──► ADS：print 日 GMV + MySQL rt_dw.ads_daily_gmv（90 行）
                 │
                 └── 流批对账：离线 DWD 重算 GMV = 931,323,579.76（一致）
 ```
@@ -41,12 +44,14 @@ Kafka DWD：dwd_order_detail（120,322 行；upsert-kafka，PK order_id,item_id�
 |---|---|
 | `cdc_kafka.sql` | MySQL `ods_orders` → Kafka `ods_orders_cdc`（ODS） |
 | `cdc_order_items.sql` | MySQL `ods_order_items` → Kafka `ods_order_items_cdc`（ODS） |
-| `dwd_order_detail.sql` | Kafka ODS 双流 join、过滤 paid → Kafka DWD（upsert-kafka） |
-| `dws_ads_daily_gmv.sql` | Kafka DWD → DWS（按日 upsert）+ ADS（print 日 GMV） |
+| `dwd_order_detail.sql` | Kafka ODS 双流 join、过滤 paid → Kafka DWD + MySQL DWD（两路 sink） |
+| `dws_ads_daily_gmv.sql` | Kafka DWD → DWS（按日 upsert）+ ADS（print + MySQL 日 GMV） |
 | `gmv_job.sql` | 一步版老链路（直接读 ODS → 按日 GMV → print）；用于对照，**不要和分层版同时跑** |
 | `cdc_test.sql` | 连通性冒烟测试：只读 `ods_orders` 直接 print，不经过 Kafka |
 | `mysql_ddl.sql` | 源库两张表的 DDL（与 VM 上实际 MySQL 表一致） |
+| `rt_mysql_ddl.sql` | 实时层 MySQL 落地表的 DDL：`rt_dw.dwd_order_detail` / `rt_dw.ads_daily_gmv` |
 | `verify.sql` | 源库侧的 90 天 GMV / 行数复核 SQL |
+| `verify_rt_mysql.sql` | 实时层 MySQL 落地复核：行数、总额、DWD/ADS 逐日差异 |
 
 ## 环境
 
@@ -55,6 +60,9 @@ Kafka DWD：dwd_order_detail（120,322 行；upsert-kafka，PK order_id,item_id�
   - `flink-sql-connector-mysql-cdc-3.4.0.jar`
   - `mysql-connector-j-8.4.0.jar`
   - `flink-sql-connector-kafka-3.4.0-1.20.jar`
+  - `flink-connector-jdbc-3.3.0-1.20.jar`（DWD/ADS 落 MySQL 用，Maven Central 可下）
+- **MySQL 落地库**：`rt_dw`，表 `dwd_order_detail`、`ads_daily_gmv`；JDBC sink 用 `cdc` 用户
+  - DWD/ADS 的 MySQL sink 是 upsert（表有主键），重跑最终值不变
 - **MySQL**：8.0.46，数据库 `demo_db`，用户 `cdc@'%'` 使用 `mysql_native_password`（demo 密码 `123456`）
   - 注意：MySQL 8.4 移除了 `SHOW MASTER STATUS`，CDC 连接器会启动失败；本链路固定在 8.0
 - **Kafka**：容器名 `kafka`，镜像 `apache/kafka:latest`，端口 `9092`
@@ -69,7 +77,8 @@ Kafka DWD：dwd_order_detail（120,322 行；upsert-kafka，PK order_id,item_id�
 docker run -d --name kafka -p 9092:9092 \
   -e KAFKA_HEAP_OPTS="-Xmx512m -Xms512m" apache/kafka:latest
 
-# 1) 建 topic：ODS 两个；DWD / DWS 两个用 compact
+# 1) 建 rt_dw 落地表（DWD + ADS）和 topic：ODS 两个；DWD / DWS 两个用 compact
+docker exec -i mysql8 mysql -uroot -p123456 < stream/rt_mysql_ddl.sql
 for t in ods_orders_cdc ods_order_items_cdc; do
   docker exec -i kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
     --create --if-not-exists --topic "$t" --partitions 1 --replication-factor 1
@@ -125,6 +134,9 @@ upsert-kafka 会按主键覆盖，最终值不变，不删 topic 则 changelog �
 4. **源库复核**：在 MySQL 里执行 `verify.sql`，直接 join 源表同样得到 931,323,579.76；
    90 天逐日与 DWS 对比，最大绝对差 2.8e-08（浮点精度）。
 5. **离线对账**：离线 DWD 重算 GMV = 931,323,579.76，与实时一分不差。
+6. **MySQL 落地**：`rt_dw.dwd_order_detail` 120,322 行、`SUM(amount)` = 931,323,579.76；
+   `rt_dw.ads_daily_gmv` 90 行、合计 931,323,579.76；DWD 按日与 ADS 逐日差异 0。
+   Text2SQL 的实时数据源就直接读 `rt_dw.dwd_order_detail`（见 `ai/README.md`）。
 
 `verify.sql` 的行数与 GMV 预期：
 
@@ -150,7 +162,7 @@ paid_gmv 931323579.76
 
 ## 当前边界 / 下一步
 
-- 当前 **DWD / DWS 已落 Kafka，ADS 是 print**；还没有 MySQL sink / BI / 可视化层。
+- 当前 **DWD / DWS 已落 Kafka**，**DWD / ADS 已落 MySQL**（`rt_dw`），ADS 同时保留 print 便于对账。
 - 按 `order_date` 的 `GROUP BY` 是**连续聚合**，不是事件时间窗口；当前是快照回放场景，结果会收敛到离线值。
   真实在线流需要补 watermark / 窗口、乱序与迟到处理。
-- 下一步：ADS 接 MySQL（或 ClickHouse）→ 接看板；再给 `ai/` 的 Text2SQL 接实时数据源。
+- 下一步：接看板 / BI；事件时间窗口；Text2SQL 已经能读实时源，后续可把实时明细再扩更多维度。

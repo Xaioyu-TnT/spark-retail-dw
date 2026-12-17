@@ -32,4 +32,5 @@
 2. 订单数用 COUNT(DISTINCT order_id)，不能用 COUNT(*)，因为明细表是多行一单。
 3. 用户数用 COUNT(DISTINCT user_id)。
 4. 品类共 6 个，地区共 6 个，年龄段分 18-25 / 26-35 / 36-45 / 46+ 四段。
-5. 只写 SELECT 查询，不要写 DDL/DML。
+5. 只写单条 SELECT 查询，不要写 DDL/DML。
+6. 只使用上面列出的表；不要调用 read_parquet/read_csv 等外部读取函数，不要写 PRAGMA/ATTACH/COPY。

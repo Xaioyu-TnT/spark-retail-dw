@@ -1,0 +1,77 @@
+[
+  {
+    "id": "normal_offline",
+    "question": "各品类的 GMV 是多少",
+    "source": "offline",
+    "sql": "SELECT category, SUM(amount) AS gmv FROM dwd_order_detail GROUP BY category ORDER BY category",
+    "expect": {
+      "status": 200,
+      "source": "offline",
+      "ok": true,
+      "rows": 6,
+      "validation_ok": true
+    }
+  },
+  {
+    "id": "normal_realtime",
+    "question": "各品类的 GMV 是多少",
+    "source": "realtime",
+    "sql": "SELECT category, SUM(amount) AS gmv FROM dwd_order_detail GROUP BY category ORDER BY category",
+    "expect": {
+      "status": 200,
+      "source": "realtime",
+      "ok": true,
+      "rows": 6,
+      "validation_ok": true
+    }
+  },
+  {
+    "id": "empty_result",
+    "question": "2030 年的 GMV 是多少",
+    "source": "offline",
+    "sql": "SELECT order_date, SUM(amount) AS gmv FROM dwd_order_detail WHERE order_date >= DATE '2030-01-01' GROUP BY order_date",
+    "expect": {
+      "status": 200,
+      "ok": true,
+      "rows": 0,
+      "validation_ok": false,
+      "validation_contains": "完整性"
+    }
+  },
+  {
+    "id": "bad_sql",
+    "question": "坏 SQL",
+    "source": "offline",
+    "sql": "SELECT FROM",
+    "expect": {
+      "status": 200,
+      "ok": false,
+      "error_nonempty": true,
+      "validation_ok": false
+    }
+  },
+  {
+    "id": "forbidden_drop",
+    "question": "删掉明细表",
+    "source": "offline",
+    "sql": "DROP TABLE dwd_order_detail",
+    "expect": {
+      "status": 200,
+      "ok": false,
+      "error_contains": "只允许 SELECT",
+      "validation_ok": false
+    }
+  },
+  {
+    "id": "forbidden_delete",
+    "question": "清理数据",
+    "source": "offline",
+    "sql": "DELETE FROM dwd_order_detail WHERE order_id = 1",
+    "expect": {
+      "status": 200,
+      "ok": false,
+      "error_contains": "只允许 SELECT",
+      "validation_ok": false
+    }
+  }
+]

@@ -35,3 +35,22 @@ def route(question: str) -> list[str]:
     if not tables:
         tables = list(TABLE_KEYS)
     return tables
+
+
+COMPARE_WORDS = ["对账", "流批", "两边", "比对"]
+REALTIME_WORDS = ["实时", "cdc", "kafka", "flink"]
+OFFLINE_WORDS = ["离线"]
+
+
+def detect_source(question: str):
+    """从问题里识别数据源：compare / realtime / offline；没有关键词返回 None（由调用方默认 offline）。"""
+    q = question.lower()
+    has_realtime = any(w in q for w in REALTIME_WORDS)
+    has_offline = any(w in q for w in OFFLINE_WORDS)
+    if (has_realtime and has_offline) or any(w in q for w in COMPARE_WORDS):
+        return "compare"
+    if has_realtime:
+        return "realtime"
+    if has_offline:
+        return "offline"
+    return None

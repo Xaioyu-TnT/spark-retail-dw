@@ -1,6 +1,6 @@
 -- DWS/ADS 层：读 DWD 的 upsert-kafka，按日汇总 GMV
---   DWS：写入 dws_daily_gmv（upsert-kafka，按 dt 更新）
---   ADS：同一份日 GMV print 输出（当前报表结果层）
+--   DWS：写入 Kafka dws_daily_gmv（upsert-kafka，按 dt 更新）
+--   ADS：同一份日 GMV print + 写 MySQL rt_dw.ads_daily_gmv（JDBC upsert）
 SET 'execution.checkpointing.interval' = '5s';
 SET 'execution.checkpointing.storage' = 'filesystem';
 SET 'execution.checkpointing.dir' = 'file:///home/data/flink-checkpoints';
@@ -42,6 +42,19 @@ CREATE TABLE ads_sink (
   gmv DOUBLE
 ) WITH ('connector' = 'print');
 
+CREATE TABLE ads_mysql_sink (
+  dt DATE,
+  gmv DOUBLE,
+  PRIMARY KEY (dt) NOT ENFORCED
+) WITH (
+  'connector' = 'jdbc',
+  'url' = 'jdbc:mysql://localhost:3306/rt_dw?useSSL=false&serverTimezone=UTC&characterEncoding=UTF-8',
+  'table-name' = 'ads_daily_gmv',
+  'username' = 'cdc',
+  'password' = '123456',
+  'driver' = 'com.mysql.cj.jdbc.Driver'
+);
+
 CREATE TEMPORARY VIEW dws_daily AS
 SELECT order_date AS dt,
        SUM(amount) AS gmv
@@ -51,4 +64,5 @@ GROUP BY order_date;
 BEGIN STATEMENT SET;
 INSERT INTO dws_sink SELECT dt, gmv FROM dws_daily;
 INSERT INTO ads_sink SELECT dt, gmv FROM dws_daily;
+INSERT INTO ads_mysql_sink SELECT CAST(dt AS DATE), gmv FROM dws_daily;
 END;

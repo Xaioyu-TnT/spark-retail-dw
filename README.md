@@ -1,10 +1,13 @@
-# 电商与零售数仓（Spark 离线 + Flink 实时）
+# 电商与零售数仓（Spark 离线 + Flink 实时 + Text2SQL）
 
 基于 Apache Spark 3.5 的离线数据仓库实践：按 **ODS → DWD → DWS → ADS** 四层建模，
 覆盖分区设计、增量处理、数据倾斜调优、任务调度与可视化。
 
 另补了一条 **MySQL CDC → Kafka → Flink** 的实时链路，用 90 天流批对账验证：
 实时 GMV = 离线 GMV = **931,323,579.76**。
+
+再往上是自然语言取数层：LLM 生成 DuckDB SQL、自报假设、过 5 条断言；离线与实时两套
+同名表让同一句问题可以双边执行对比；FastAPI 暴露 `/ask`，pytest 覆盖 12 个接口用例。
 
 ![数据看板](docs/dashboard.png)
 
@@ -18,7 +21,9 @@
 | 真实规模数据 | 54.8 万行零售交易，含取消单/负数量/空客户号 | 清洗后 52.96 万行，产出 RFM |
 | 调度 | cron 每日 02:00 + 日志轮转 | 单次执行 8.2 秒，返回码 0 |
 | 可视化 | ADS 同步 MySQL → matplotlib 六宫格 | 6 张图，PNG 直出 |
-| 实时链路 | MySQL CDC → Kafka → Flink 分层（DWD 明细 / DWS 按日 / ADS print） | 90 天 GMV **931,323,579.76**，与离线一致 |
+| 实时链路 | MySQL CDC → Kafka → Flink 分层（DWD 明细 / DWS 按日 / ADS）；DWD/ADS 落 MySQL | 90 天 GMV **931,323,579.76**，与离线一致 |
+| 自然语言取数 | LLM 生成 DuckDB SQL + 5 条断言 + SELECT-only 防护；离线/实时/对比 | 10/10；3 个坏 SQL 全拦；双边 10/10 |
+| 服务与测试 | FastAPI `/ask` + pytest 接口自动化 | 12 passed；报告 [`ai/report.html`](ai/report.html) |
 
 ## 2. 架构
 
@@ -56,6 +61,16 @@ Kafka DWD（dwd_order_detail，upsert-kafka）
 血缘图见 `docs/lineage.png`，完整项目复盘见 `docs/项目复盘.docx`；
 实时链路的启动命令、9 个坑和验证结果见 [`stream/README.md`](stream/README.md)。
 
+AI 取数层：
+
+```
+offline parquet ─┐
+                 ├─ DuckDB 同名 6 表 ─ LLM 生成 SQL → 5 条断言 → CLI / FastAPI(/ask)
+realtime MySQL ──┘
+```
+
+`--source offline|realtime|compare` 选择数据源；详见 [`ai/README.md`](ai/README.md)。
+
 ## 3. 快速开始
 
 ```bash
@@ -88,6 +103,8 @@ python jobs/dashboard.py
 
 # 9. 实时链路（MySQL CDC → Kafka → Flink 分层 DWD/DWS/ADS，步骤见 stream/README.md）
 #    分层作业：stream/cdc_*.sql → stream/dwd_order_detail.sql → stream/dws_ads_daily_gmv.sql
+
+# 10. Text2SQL：见 ai/README.md（--source offline/realtime/compare、FastAPI、pytest）
 ```
 
 ## 4. 目录
@@ -200,24 +217,40 @@ check_quality（SSH 回宿主机，5 条断言，9s）
 ## 8. 实时链路（MySQL CDC → Kafka → Flink 分层）
 
 在离线数仓之外补的实时链路：MySQL 8.0 的 `ods_orders` / `ods_order_items` 经 Flink CDC
-读 binlog 写入 Kafka ODS；Flink SQL 再做 DWD（明细）→ DWS（按日）→ ADS（print）。
+读 binlog 写入 Kafka ODS；Flink SQL 再做 DWD（明细）→ DWS（按日）→ ADS。DWD 与 ADS
+同时经 JDBC sink 落到 MySQL `rt_dw`。
 
 | 层 | 结果 |
 |---|---|
 | ODS | `ods_orders_cdc` 100,000 / `ods_order_items_cdc` 200,008 |
-| DWD | `dwd_order_detail` 120,322 行；`SUM(amount)` = 931,323,579.76 |
-| DWS / ADS | 90 天日 GMV 合计 **931,323,579.76**，与离线 DWD 重算一致 |
+| DWD | Kafka + MySQL 各 120,322 行；`SUM(amount)` = 931,323,579.76 |
+| DWS | Kafka 90 个 `dt`，逐日 GMV 合计 931,323,579.76 |
+| ADS | print + MySQL `rt_dw.ads_daily_gmv` 90 行；与 DWD 逐日差异 0 |
 | 对账 | DWS / ADS / MySQL 源库逐日对比，最大浮点差 2.8e-08 |
 | 踩坑 | 9 条（MySQL 8.4 / 认证 / UTC / slot / checkpoint / 重复快照 / upsert-kafka 源等） |
 
 启动步骤、文件说明、验证结果见 [`stream/README.md`](stream/README.md)；分层 SQL 在
-`stream/` 目录下，源库 DDL 与复核 SQL 也放在那里。
+`stream/` 目录下，源库 DDL、实时 MySQL DDL 与复核 SQL 也放在那里。
 
-## 9. 已知限制
+## 9. 自然语言取数与服务
+
+`ai/` 下是 Text2SQL 取数层：中文问题 → 路由选表 → LLM 生成 DuckDB SQL + 自报假设 → 5 条断言校验。
+支持离线 parquet 与实时 MySQL 两套**表名/字段完全一致**的数据源，因此同一条 SQL 可在两边执行：
+
+- `--source offline|realtime|compare`：对比模式只生成一次 SQL，两边各跑一次并逐行比对
+- SQL 防护：只允许单条 SELECT / WITH，DDL/DML、多语句和 read_parquet 等外部读取会被拒绝
+- FastAPI：`GET /health`、`POST /ask`（请求体 `{question, source}`）
+- 测试：12 个 pytest 用例覆盖正常、空结果、坏 SQL、越权、双源对比等；报告在 `ai/report.html`
+- 实测：离线 10/10；同一 SQL 离线/实时双边 10/10；接口测试 12 passed
+
+完整说明、接口字段与限制见 [`ai/README.md`](ai/README.md)。
+
+## 10. 已知限制
 
 - 模拟业务数据为均匀随机分布，品类占比接近 18%；真实零售数据（`etl_real.py`）才体现长尾。
 - 运行在 local 模式，未验证 YARN/K8s 提交；多任务依赖调度未接入（可用 DolphinScheduler 替换 cron）。
-- 实时链路 DWD / DWS 已落 Kafka（upsert-kafka），ADS 仍为 print；按日连续聚合而非事件时间窗口，
+- 实时链路 DWD / DWS 已落 Kafka，DWD / ADS 已落 MySQL；ADS 同时保留 print；按日连续聚合而非事件时间窗口，
   当前为快照回放验证，真实在线流还需 watermark / 窗口与迟到处理。
+- Text2SQL 的实时维表复用离线 parquet（静态），测试里的 LLM 被 mock 以保证确定性；FastAPI 暂无鉴权/限流。
 - 零售数据集为「UCI Online Retail schema 的同分布合成数据」：公开数据集下载受限（约 10 KB/s
   且不支持断点续传，30 分钟未取到完整包），故用幂律分布 + 季节波动模拟，ETL 可直接切真实文件。
