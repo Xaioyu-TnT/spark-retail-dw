@@ -59,6 +59,8 @@ Kafka DWD（dwd_order_detail，upsert-kafka）
 ```
 
 血缘图见 `docs/lineage.png`，完整项目复盘见 `docs/项目复盘.docx`；
+完整图文讲解见 [`项目完整解释`](docs/项目完整解释-离线数仓+实时数仓+Text2SQL-1217.docx)
+（PDF：[同文件](docs/项目完整解释-离线数仓+实时数仓+Text2SQL-1217.pdf)）。
 实时链路的启动命令、9 个坑和验证结果见 [`stream/README.md`](stream/README.md)。
 
 AI 取数层：
