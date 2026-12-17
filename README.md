@@ -18,7 +18,7 @@
 | 真实规模数据 | 54.8 万行零售交易，含取消单/负数量/空客户号 | 清洗后 52.96 万行，产出 RFM |
 | 调度 | cron 每日 02:00 + 日志轮转 | 单次执行 8.2 秒，返回码 0 |
 | 可视化 | ADS 同步 MySQL → matplotlib 六宫格 | 6 张图，PNG 直出 |
-| 实时链路 | Flink CDC → Kafka → Flink SQL 双流 join、过滤 `paid`、按日聚合 | 90 天 GMV **931,323,579.76**，与离线一致 |
+| 实时链路 | MySQL CDC → Kafka → Flink 分层（DWD 明细 / DWS 按日 / ADS print） | 90 天 GMV **931,323,579.76**，与离线一致 |
 
 ## 2. 架构
 
@@ -44,14 +44,17 @@
 MySQL 8.0（demo_db：ods_orders 100,000 / ods_order_items 200,008）
       │ Flink CDC 3.4.0（读 binlog）
       ▼
-Kafka（ods_orders_cdc / ods_order_items_cdc）
-      │ Flink SQL（debezium-json）：双流 join，过滤 paid，按 order_date 聚合
+Kafka ODS（ods_orders_cdc / ods_order_items_cdc）
+      │ DWD：双流 join、过滤 paid → dwd_order_detail（120,322 行）
       ▼
-日 GMV（print） ── 流批对账 ──► 离线 DWD 重算 GMV = 931,323,579.76（一致）
+Kafka DWD（dwd_order_detail，upsert-kafka）
+      │ DWS：按 order_date 汇总 → dws_daily_gmv（90 个 dt）
+      ├──► ADS：print 日 GMV
+      └──► 流批对账：离线 DWD 重算 GMV = 931,323,579.76（一致）
 ```
 
 血缘图见 `docs/lineage.png`，完整项目复盘见 `docs/项目复盘.docx`；
-实时链路的启动命令、8 个坑和对账方式见 [`stream/README.md`](stream/README.md)。
+实时链路的启动命令、9 个坑和验证结果见 [`stream/README.md`](stream/README.md)。
 
 ## 3. 快速开始
 
@@ -83,8 +86,8 @@ python jobs/etl_real.py
 python jobs/prep_bi.py
 python jobs/dashboard.py
 
-# 9. 实时链路（MySQL CDC → Kafka → Flink，步骤见 stream/README.md）
-#    三个 SQL 在 stream/ 下：cdc_kafka.sql / cdc_order_items.sql / gmv_job.sql
+# 9. 实时链路（MySQL CDC → Kafka → Flink 分层 DWD/DWS/ADS，步骤见 stream/README.md）
+#    分层作业：stream/cdc_*.sql → stream/dwd_order_detail.sql → stream/dws_ads_daily_gmv.sql
 ```
 
 ## 4. 目录
@@ -194,26 +197,27 @@ check_quality（SSH 回宿主机，5 条断言，9s）
 | 任务 1 秒失败 exit 127 | 长命令被折行，第二行当命令执行 | 配 `~/.ssh/config` 别名，命令收成一行 |
 | 节点面板置灰 | 工作流上线后背锁定 | 下线 → 编辑 → 保存 → 重新上线 |
 
-## 8. 实时链路（MySQL CDC → Kafka → Flink）
+## 8. 实时链路（MySQL CDC → Kafka → Flink 分层）
 
 在离线数仓之外补的实时链路：MySQL 8.0 的 `ods_orders` / `ods_order_items` 经 Flink CDC
-读 binlog 写入 Kafka，再由 Flink SQL 双流 join、过滤 `paid`、按 `order_date` 聚合日 GMV。
+读 binlog 写入 Kafka ODS；Flink SQL 再做 DWD（明细）→ DWS（按日）→ ADS（print）。
 
-| 项 | 结果 |
+| 层 | 结果 |
 |---|---|
-| 源数据 | `ods_orders` 100,000 行；`ods_order_items` 200,008 行 |
-| 实时结果 | 90 天 GMV 合计 **931,323,579.76** |
-| 流批对账 | 与离线 DWD 重算的 GMV 一分不差 |
-| 踩坑 | 8 条（MySQL 8.4 / 认证插件 / UTC 时区 / slot / checkpoint / 重复快照等） |
+| ODS | `ods_orders_cdc` 100,000 / `ods_order_items_cdc` 200,008 |
+| DWD | `dwd_order_detail` 120,322 行；`SUM(amount)` = 931,323,579.76 |
+| DWS / ADS | 90 天日 GMV 合计 **931,323,579.76**，与离线 DWD 重算一致 |
+| 对账 | DWS / ADS / MySQL 源库逐日对比，最大浮点差 2.8e-08 |
+| 踩坑 | 9 条（MySQL 8.4 / 认证 / UTC / slot / checkpoint / 重复快照 / upsert-kafka 源等） |
 
-启动步骤、文件说明、8 个坑见 [`stream/README.md`](stream/README.md)，三个 Flink SQL
-在 `stream/` 目录下，源库 DDL 与复核 SQL 也放在那里。
+启动步骤、文件说明、验证结果见 [`stream/README.md`](stream/README.md)；分层 SQL 在
+`stream/` 目录下，源库 DDL 与复核 SQL 也放在那里。
 
 ## 9. 已知限制
 
 - 模拟业务数据为均匀随机分布，品类占比接近 18%；真实零售数据（`etl_real.py`）才体现长尾。
 - 运行在 local 模式，未验证 YARN/K8s 提交；多任务依赖调度未接入（可用 DolphinScheduler 替换 cron）。
-- 实时链路目前是 MVP：sink 为 print，尚未拆 DWD / DWS / ADS 分层；按日连续聚合而非事件时间窗口，
+- 实时链路 DWD / DWS 已落 Kafka（upsert-kafka），ADS 仍为 print；按日连续聚合而非事件时间窗口，
   当前为快照回放验证，真实在线流还需 watermark / 窗口与迟到处理。
 - 零售数据集为「UCI Online Retail schema 的同分布合成数据」：公开数据集下载受限（约 10 KB/s
   且不支持断点续传，30 分钟未取到完整包），故用幂律分布 + 季节波动模拟，ETL 可直接切真实文件。

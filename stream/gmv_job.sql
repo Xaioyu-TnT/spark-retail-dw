@@ -1,3 +1,4 @@
+-- 一步版老链路（保留对照；不要和分层版 dwd_order_detail.sql + dws_ads_daily_gmv.sql 同时跑）
 -- 两条 Kafka CDC 流 join，过滤 paid，按 order_date 聚合日 GMV；print 输出
 SET 'execution.checkpointing.interval' = '5s';
 SET 'execution.checkpointing.storage' = 'filesystem';

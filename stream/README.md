@@ -1,47 +1,50 @@
-# 实时链路（MySQL CDC → Kafka → Flink）
+# 实时链路（MySQL CDC → Kafka → Flink 分层 DWD / DWS / ADS）
 
-在离线数仓之上补的一条实时链路：MySQL 8.0 的 `ods_orders` / `ods_order_items`
-经 Flink CDC 读 binlog 写入 Kafka，再由 Flink SQL 双流 join、过滤 `paid`、按 `order_date`
-聚合日 GMV。
+在离线数仓之上补的一条实时链路：MySQL 8.0 的 `ods_orders` / `ods_order_items` 经 Flink CDC
+读 binlog 写入 Kafka ODS；Flink SQL 再做 **DWD（明细）→ DWS（按日汇总）→ ADS（报表输出）**。
 
-**实测结果**：90 天 GMV 合计 **931,323,579.76**，与离线 DWD 重算结果完全一致。
+**实测结果**：DWD 120,322 行；DWS / ADS 最终 90 天 GMV 合计 **931,323,579.76**，与离线 DWD
+重算结果完全一致。
 
-## 结果
+## 结果（2026-12-17 实测）
 
-| 项 | 值 |
-|---|---|
-| 源表 | `demo_db.ods_orders` **100,000** 行；`demo_db.ods_order_items` **200,008** 行 |
-| Kafka | `ods_orders_cdc` / `ods_order_items_cdc` |
-| 计算 | join on `order_id`，`order_status='paid'`，`SUM(quantity * unit_price)`，按 `order_date` 聚合 |
-| 对账 | 90 天（2026-01-01 ~ 2026-03-31）合计 **931,323,579.76**，与离线 DWD 一致 |
+| 层 | 介质 | 结果 |
+|---|---|---|
+| ODS | Kafka `ods_orders_cdc` / `ods_order_items_cdc` | 100,000 / 200,008 行 |
+| DWD | Kafka `dwd_order_detail`（upsert-kafka，PK `order_id,item_id`） | 120,322 行；`SUM(amount)` = **931,323,579.76**；90 个日期 |
+| DWS | Kafka `dws_daily_gmv`（upsert-kafka，PK `dt`） | 最终 90 个 `dt`；逐日 GMV 合计 **931,323,579.76** |
+| ADS | print（日 GMV） | 最终 90 个日值；合计 **931,323,579.76** |
+| 源库复核 | MySQL `verify.sql` | 90 天日 GMV 与 DWS 逐日一致；最大浮点差 2.8e-08 |
 
 一个数字同时验证了四件事：没有丢数、没有重复、join 口径正确、聚合口径正确。
 
 ## 架构
 
 ```
-MySQL 8.0（demo_db）
-  ods_orders 100,000 行 / ods_order_items 200,008 行
-        │  Flink CDC 3.4.0（mysql-cdc，读 binlog）
-        ▼
-Kafka（apache/kafka:latest，localhost:9092）
-  ods_orders_cdc / ods_order_items_cdc
-        │  Flink SQL（debezium-json，双流 join）
-        │  WHERE order_status='paid'，GROUP BY order_date
-        ▼
-日 GMV（print）
-        │  流批对账
-离线 Spark DWD 重算：931,323,579.76  ←  一致
+MySQL 8.0（demo_db：ods_orders 100,000 / ods_order_items 200,008）
+      │  Flink CDC 3.4.0（读 binlog，debezium-json）
+      ▼
+Kafka ODS：ods_orders_cdc / ods_order_items_cdc
+      │  stream/dwd_order_detail.sql：双流 join、WHERE paid、amount = quantity * unit_price
+      ▼
+Kafka DWD：dwd_order_detail（120,322 行；upsert-kafka，PK order_id,item_id）
+      │  stream/dws_ads_daily_gmv.sql：GROUP BY order_date，SUM(amount)
+      ├──► Kafka DWS：dws_daily_gmv（90 个 dt；upsert-kafka，PK dt）
+      └──► ADS：print 日 GMV（最终 90 天，合计 931,323,579.76）
+                │
+                └── 流批对账：离线 DWD 重算 GMV = 931,323,579.76（一致）
 ```
 
 ## 文件
 
 | 文件 | 作用 |
 |---|---|
-| `cdc_kafka.sql` | MySQL `ods_orders` → Kafka `ods_orders_cdc` |
-| `cdc_order_items.sql` | MySQL `ods_order_items` → Kafka `ods_order_items_cdc` |
-| `gmv_job.sql` | 两个 Kafka source 双流 join → 按日 GMV → print |
-| `cdc_test.sql` | 连通性冒烟测试：只读 `ods_orders` 直接 print，不经过 Kafka，用于排障 |
+| `cdc_kafka.sql` | MySQL `ods_orders` → Kafka `ods_orders_cdc`（ODS） |
+| `cdc_order_items.sql` | MySQL `ods_order_items` → Kafka `ods_order_items_cdc`（ODS） |
+| `dwd_order_detail.sql` | Kafka ODS 双流 join、过滤 paid → Kafka DWD（upsert-kafka） |
+| `dws_ads_daily_gmv.sql` | Kafka DWD → DWS（按日 upsert）+ ADS（print 日 GMV） |
+| `gmv_job.sql` | 一步版老链路（直接读 ODS → 按日 GMV → print）；用于对照，**不要和分层版同时跑** |
+| `cdc_test.sql` | 连通性冒烟测试：只读 `ods_orders` 直接 print，不经过 Kafka |
 | `mysql_ddl.sql` | 源库两张表的 DDL（与 VM 上实际 MySQL 表一致） |
 | `verify.sql` | 源库侧的 90 天 GMV / 行数复核 SQL |
 
@@ -55,8 +58,9 @@ Kafka（apache/kafka:latest，localhost:9092）
 - **MySQL**：8.0.46，数据库 `demo_db`，用户 `cdc@'%'` 使用 `mysql_native_password`（demo 密码 `123456`）
   - 注意：MySQL 8.4 移除了 `SHOW MASTER STATUS`，CDC 连接器会启动失败；本链路固定在 8.0
 - **Kafka**：容器名 `kafka`，镜像 `apache/kafka:latest`，端口 `9092`
-- **Checkpoint**：`gmv_job.sql` 里使用 `file:///home/data/flink-checkpoints`
-- 源表数据来自 `jobs/gen_data.py` 生成的订单/明细，导入 MySQL 后行数应为 100,000 / 200,008
+- **Checkpoint**：`stream/*.sql` 里使用 `file:///home/data/flink-checkpoints`
+- **slot 数**：全链路 = 2 个 CDC + 1 个 DWD + 1 个 DWS/ADS = **4 个作业**，正好 4 个 slot；
+  一步版老链路是 3 个作业。两个版本二选一，不要同时跑
 
 ## 跑起来
 
@@ -65,24 +69,31 @@ Kafka（apache/kafka:latest，localhost:9092）
 docker run -d --name kafka -p 9092:9092 \
   -e KAFKA_HEAP_OPTS="-Xmx512m -Xms512m" apache/kafka:latest
 
-# 1) 建 topic（已存在会跳过）
+# 1) 建 topic：ODS 两个；DWD / DWS 两个用 compact
 for t in ods_orders_cdc ods_order_items_cdc; do
   docker exec -i kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
     --create --if-not-exists --topic "$t" --partitions 1 --replication-factor 1
+done
+for t in dwd_order_detail dws_daily_gmv; do
+  docker exec -i kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
+    --create --if-not-exists --topic "$t" --partitions 1 --replication-factor 1 \
+    --config cleanup.policy=compact
 done
 
 # 2) 起 Flink（standalone）
 ~/flink-1.20.6/bin/start-cluster.sh
 jps    # 应看到 JobManager（StandaloneSessionClusterEntrypoint）+ TaskManager
 
-# 3) 在仓库根目录提交三个作业（在 VM 上也可以把 SQL 放在 ~/ 下）
+# 3) 提交链路（在仓库根目录；如果 ODS topic 已有数据，前两个 CDC 作业可跳过）
 cd ~/spark-retail-dw
 ~/flink-1.20.6/bin/sql-client.sh -f stream/cdc_kafka.sql
 ~/flink-1.20.6/bin/sql-client.sh -f stream/cdc_order_items.sql
-# 等两个 CDC 作业完成快照、数据进入 Kafka 后，再提交 join
-~/flink-1.20.6/bin/sql-client.sh -f stream/gmv_job.sql
+# 等 ODS 两个 topic 的 offset 到 100,000 / 200,008，再提交 DWD
+~/flink-1.20.6/bin/sql-client.sh -f stream/dwd_order_detail.sql
+# 等 dwd_order_detail 的 offset 到 120,322，再提交 DWS / ADS
+~/flink-1.20.6/bin/sql-client.sh -f stream/dws_ads_daily_gmv.sql
 
-# 4) 看 print 输出
+# 4) 看 ADS print 输出
 tail -f ~/flink-1.20.6/log/flink-data-taskexecutor-0-ubuntu-data.out
 ```
 
@@ -97,13 +108,31 @@ for id in $(~/flink-1.20.6/bin/flink list | grep -o '[0-9a-f]\{32\}'); do
 done
 ```
 
-## 对账
+重跑分层：先取消 DWD / DWS/ADS 作业，删 `dwd_order_detail` 与 `dws_daily_gmv` 两个 topic，再按上面顺序重提；
+upsert-kafka 会按主键覆盖，最终值不变，不删 topic 则 changelog 计数会叠加。
 
-1. **实时侧**：`gmv_job.sql` 的 print 是 changelog 输出；取每个 `dt` 的最终值，90 天求和 = **931,323,579.76**。
-2. **源库侧**：在 MySQL 里执行 `verify.sql`，直接 join 源表得到同一个数。
-3. **离线侧**：离线 DWD 重算 GMV = **931,323,579.76**。
+从头重跑（包含 CDC）：先取消全部作业，删除 `ods_orders_cdc`、`ods_order_items_cdc`、`dwd_order_detail`、
+`dws_daily_gmv` 四个 topic，清空 checkpoint 目录 `/home/data/flink-checkpoints`，重新建 topic，
+再按 CDC → DWD → DWS/ADS 的顺序提交。不要在旧 ODS topic 上直接重提 CDC，否则会追加第二份全量快照（坑 7）。
 
-注意不要把 print 里的中间更新行全部加总——同一个日期会先后出现多次更新，取最终值再汇总。
+## 对账与验证
+
+1. **DWD**：`dwd_order_detail` 有 **120,322** 行；`SUM(amount)` = **931,323,579.76**；90 个日期。
+   与离线 DWD 的 paid 明细行数 120,322 一致。
+2. **DWS**：`dws_daily_gmv` 的 120,322 条 changelog 更新合并后是 90 个 `dt` 键，逐日 GMV 合计 931,323,579.76。
+3. **ADS**：print 输出的 changelog 形态是 `+I / -U / +U`；取每个 `dt` 最后一次 `+U/+I`，90 个日值求和
+   = **931,323,579.76**。不要把中间更新行全部加总。
+4. **源库复核**：在 MySQL 里执行 `verify.sql`，直接 join 源表同样得到 931,323,579.76；
+   90 天逐日与 DWS 对比，最大绝对差 2.8e-08（浮点精度）。
+5. **离线对账**：离线 DWD 重算 GMV = 931,323,579.76，与实时一分不差。
+
+`verify.sql` 的行数与 GMV 预期：
+
+```
+orders  100000
+items   200008
+paid_gmv 931323579.76
+```
 
 ## 踩过的坑
 
@@ -117,11 +146,11 @@ done
 | 6 | join 报 state 超限（13.5MB > 5MB） | 默认 checkpoint 存在 JobManager 内存里 | `execution.checkpointing.storage = 'filesystem'` |
 | 7 | 总 GMV 偏大 24 倍 | 取消重提 → 重新做全量快照 → topic 多份数据 | 删 topic，只重提一次 CDC，等快照完成后再跑 join |
 | 8 | `flink cancel` 报 cannot parse JobID | 手打的 ID 少了位（31 vs 32） | 用 `grep -o '[0-9a-f]\{32\}'` 自动抓 |
+| 9 | 分层时 upsert-kafka 源配 `scan.startup.mode` 报 Unsupported options | upsert-kafka 源固定从最早 offset 消费，不支持该配置 | 删掉该配置；重置时删 topic / 清 checkpoint |
 
 ## 当前边界 / 下一步
 
-- 目前是**实时链路 MVP**：`gmv_job.sql` 在一步里完成 join + 聚合，还没有拆成 DWD / DWS / ADS 分层；
-  sink 是 print，没有落 MySQL / BI。
+- 当前 **DWD / DWS 已落 Kafka，ADS 是 print**；还没有 MySQL sink / BI / 可视化层。
 - 按 `order_date` 的 `GROUP BY` 是**连续聚合**，不是事件时间窗口；当前是快照回放场景，结果会收敛到离线值。
   真实在线流需要补 watermark / 窗口、乱序与迟到处理。
-- 下一步：DWD（join + 过滤）→ DWS（日/维度汇总）→ ADS（MySQL sink），再给 `ai/` 的 Text2SQL 接实时数据源。
+- 下一步：ADS 接 MySQL（或 ClickHouse）→ 接看板；再给 `ai/` 的 Text2SQL 接实时数据源。

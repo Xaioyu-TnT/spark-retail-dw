@@ -1,0 +1,54 @@
+-- DWS/ADS 层：读 DWD 的 upsert-kafka，按日汇总 GMV
+--   DWS：写入 dws_daily_gmv（upsert-kafka，按 dt 更新）
+--   ADS：同一份日 GMV print 输出（当前报表结果层）
+SET 'execution.checkpointing.interval' = '5s';
+SET 'execution.checkpointing.storage' = 'filesystem';
+SET 'execution.checkpointing.dir' = 'file:///home/data/flink-checkpoints';
+SET 'execution.runtime-mode' = 'streaming';
+
+CREATE TABLE dwd_src (
+  order_id INT,
+  item_id INT,
+  user_id INT,
+  product_id INT,
+  order_date STRING,
+  quantity INT,
+  unit_price DOUBLE,
+  amount DOUBLE,
+  PRIMARY KEY (order_id, item_id) NOT ENFORCED
+) WITH (
+  'connector' = 'upsert-kafka',
+  'topic' = 'dwd_order_detail',
+  'properties.bootstrap.servers' = 'localhost:9092',
+  'properties.group.id' = 'dws_ads_daily_gmv',
+  'key.format' = 'json',
+  'value.format' = 'json'
+);
+
+CREATE TABLE dws_sink (
+  dt STRING,
+  gmv DOUBLE,
+  PRIMARY KEY (dt) NOT ENFORCED
+) WITH (
+  'connector' = 'upsert-kafka',
+  'topic' = 'dws_daily_gmv',
+  'properties.bootstrap.servers' = 'localhost:9092',
+  'key.format' = 'json',
+  'value.format' = 'json'
+);
+
+CREATE TABLE ads_sink (
+  dt STRING,
+  gmv DOUBLE
+) WITH ('connector' = 'print');
+
+CREATE TEMPORARY VIEW dws_daily AS
+SELECT order_date AS dt,
+       SUM(amount) AS gmv
+FROM dwd_src
+GROUP BY order_date;
+
+BEGIN STATEMENT SET;
+INSERT INTO dws_sink SELECT dt, gmv FROM dws_daily;
+INSERT INTO ads_sink SELECT dt, gmv FROM dws_daily;
+END;
