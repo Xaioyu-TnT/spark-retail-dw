@@ -7,7 +7,7 @@
 实时 GMV = 离线 GMV = **931,323,579.76**。
 
 再往上是自然语言取数层：LLM 生成 DuckDB SQL、自报假设、过 5 条断言；离线与实时两套
-同名表让同一句问题可以双边执行对比；FastAPI 暴露 `/ask`，pytest 覆盖 12 个接口用例。
+同名表让同一句问题可以双边执行对比；FastAPI 暴露 `/ask`（X-API-Key + 限流），pytest 覆盖 22 个用例。
 
 ![数据看板](docs/dashboard.png)
 
@@ -22,8 +22,11 @@
 | 调度 | cron 每日 02:00 + 日志轮转 | 单次执行 8.2 秒，返回码 0 |
 | 可视化 | ADS 同步 MySQL → matplotlib 六宫格 | 6 张图，PNG 直出 |
 | 实时链路 | MySQL CDC → Kafka → Flink 分层（DWD 明细 / DWS 按日 / ADS）；DWD/ADS 落 MySQL | 90 天 GMV **931,323,579.76**，与离线一致 |
+| 实时维表 CDC | `demo_db` 用户/商品/地区 → Flink CDC → `rt_dw` 维表 | 20,000 / 200 / 6 行；增删改验证通过 |
+| 事件时间窗口 | 排序回放 + watermark + 1 天 TUMBLE | 90 天；931,323,579.76；与 DWS 逐日差异 0 |
+| 实时 BI | 实时 vs 离线日 GMV 对账看板 | 90 天；最大日差 2.79e-08 元；0 天超阈值 |
 | 自然语言取数 | LLM 生成 DuckDB SQL + 5 条断言 + SELECT-only 防护；离线/实时/对比 | 10/10；3 个坏 SQL 全拦；双边 10/10 |
-| 服务与测试 | FastAPI `/ask` + pytest 接口自动化 | 12 passed；报告 [`ai/report.html`](ai/report.html) |
+| 服务与测试 | FastAPI `/ask`（API Key + 限流）+ pytest 接口自动化 | 22 passed；报告 [`ai/report.html`](ai/report.html) |
 
 ## 2. 架构
 
@@ -228,11 +231,14 @@ check_quality（SSH 回宿主机，5 条断言，9s）
 | DWD | Kafka + MySQL 各 120,322 行；`SUM(amount)` = 931,323,579.76 |
 | DWS | Kafka 90 个 `dt`，逐日 GMV 合计 931,323,579.76 |
 | ADS | print + MySQL `rt_dw.ads_daily_gmv` 90 行；与 DWD 逐日差异 0 |
+| 事件时间窗口 | 回放 topic + watermark + TUMBLE：90 个日窗口，合计 931,323,579.76 |
+| 维表 CDC | `demo_db.ods_users/products/region` → Flink CDC → `rt_dw`：20,000 / 200 / 6 行 |
+| BI 对账 | 实时 vs 离线日 GMV 看板：90 天，最大日差 2.79e-08 元，0 天超阈值 |
 | 对账 | DWS / ADS / MySQL 源库逐日对比，最大浮点差 2.8e-08 |
-| 踩坑 | 9 条（MySQL 8.4 / 认证 / UTC / slot / checkpoint / 重复快照 / upsert-kafka 源等） |
+| 踩坑 | 11 条（MySQL 8.4 / 认证 / UTC / slot / checkpoint / 重复快照 / upsert-kafka / watermark / utf8mb4 等） |
 
-启动步骤、文件说明、验证结果见 [`stream/README.md`](stream/README.md)；分层 SQL 在
-`stream/` 目录下，源库 DDL、实时 MySQL DDL 与复核 SQL 也放在那里。
+启动步骤、文件说明、验证结果见 [`stream/README.md`](stream/README.md)；分层 SQL、维表 CDC、
+事件时间窗口与实时 BI 脚本在 `stream/` 目录下，源库 DDL、实时 MySQL DDL 与复核 SQL 也放在那里。
 
 ## 9. 自然语言取数与服务
 
@@ -241,9 +247,10 @@ check_quality（SSH 回宿主机，5 条断言，9s）
 
 - `--source offline|realtime|compare`：对比模式只生成一次 SQL，两边各跑一次并逐行比对
 - SQL 防护：只允许单条 SELECT / WITH，DDL/DML、多语句和 read_parquet 等外部读取会被拒绝
-- FastAPI：`GET /health`、`POST /ask`（请求体 `{question, source}`）
-- 测试：12 个 pytest 用例覆盖正常、空结果、坏 SQL、越权、双源对比等；报告在 `ai/report.html`
-- 实测：离线 10/10；同一 SQL 离线/实时双边 10/10；接口测试 12 passed
+- FastAPI：`GET /health`、`POST /ask`（请求体 `{question, source}`）；`/ask` 需要 `X-API-Key`，
+  每个 Key 60 秒窗口限流（默认 30 次，429 + `Retry-After`）
+- 测试：22 个 pytest 用例覆盖正常、空结果、坏 SQL、越权、双源对比、鉴权与限流；报告在 `ai/report.html`
+- 实测：离线 10/10；同一 SQL 离线/实时双边 10/10；接口测试 22 passed
 
 完整说明、接口字段与限制见 [`ai/README.md`](ai/README.md)。
 
@@ -251,8 +258,10 @@ check_quality（SSH 回宿主机，5 条断言，9s）
 
 - 模拟业务数据为均匀随机分布，品类占比接近 18%；真实零售数据（`etl_real.py`）才体现长尾。
 - 运行在 local 模式，未验证 YARN/K8s 提交；多任务依赖调度未接入（可用 DolphinScheduler 替换 cron）。
-- 实时链路 DWD / DWS 已落 Kafka，DWD / ADS 已落 MySQL；ADS 同时保留 print；按日连续聚合而非事件时间窗口，
-  当前为快照回放验证，真实在线流还需 watermark / 窗口与迟到处理。
-- Text2SQL 的实时维表复用离线 parquet（静态），测试里的 LLM 被 mock 以保证确定性；FastAPI 暂无鉴权/限流。
+- 实时链路 DWD / DWS 已落 Kafka，DWD / ADS / 维表 / 窗口结果已落 MySQL；ADS 保留 print。
+  主 DWS 仍是按日连续聚合；事件时间窗口已用排序回放 + watermark 验证，生产还需真实事件时间、
+  乱序与迟到处理。维表源由 `load_dims.py` 从离线 parquet 初始化，增删改由 Flink CDC 同步。
+- Text2SQL 测试里的 LLM 被 mock 以保证确定性；FastAPI 已有单 Key 鉴权和进程内限流，
+  但还没做审计日志、多 Key 轮换、TLS 和分布式限流。
 - 零售数据集为「UCI Online Retail schema 的同分布合成数据」：公开数据集下载受限（约 10 KB/s
   且不支持断点续传，30 分钟未取到完整包），故用幂律分布 + 季节波动模拟，ETL 可直接切真实文件。

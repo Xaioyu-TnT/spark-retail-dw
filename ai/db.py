@@ -2,7 +2,7 @@
 
 支持两个数据源，且**表名/字段名完全一致**，因此同一条 SQL 可以分别在两边执行：
 - offline：warehouse_star 的 parquet（现有离线数仓）
-- realtime：MySQL 的实时数仓（demo_db 的 ODS 源表 + rt_dw 的 Flink 实时结果 + 静态维表）
+- realtime：MySQL 的实时数仓（demo_db 的 ODS 源表 + rt_dw 的 Flink 实时结果 + CDC 维表）
 
 所有查询都从这里拿连接，避免每个脚本各写一遍路径。
 """
@@ -22,9 +22,6 @@ TABLES = {
     "dwd_order_detail": (f"{BASE}/dwd_order_detail/**/*.parquet", 120322),
 }
 
-DIM_TABLES = ("ods_users", "ods_products", "ods_region")
-
-
 def _parquet_view(con, name):
     path, _ = TABLES[name]
     con.execute(f"CREATE OR REPLACE VIEW {name} AS SELECT * FROM read_parquet('{path}')")
@@ -38,7 +35,7 @@ def _connect_offline(con):
 def _connect_realtime(con):
     """MySQL 实时层视图。
 
-    维度表（用户/商品/地区）在本项目里是静态参考数据，直接复用离线 parquet；
+    维度表（用户/商品/地区）由 Flink CDC 从 demo_db 同步到 rt_dw.ods_*；
     ODS 订单/明细用 MySQL 源库 demo_db；DWD 明细用 Flink 实时落库的 rt_dw.dwd_order_detail。
     """
     try:
@@ -56,9 +53,21 @@ def _connect_realtime(con):
         dsn = f"host={host} port={port} user={user} password={password} database={db}"
         con.execute(f"ATTACH '{dsn}' AS {alias} (TYPE mysql)")
 
-    for name in DIM_TABLES:
-        _parquet_view(con, name)
-
+    con.execute("""
+        CREATE OR REPLACE VIEW ods_users AS
+        SELECT user_id, user_name, gender, age, region_id, reg_date
+        FROM rt.ods_users
+    """)
+    con.execute("""
+        CREATE OR REPLACE VIEW ods_products AS
+        SELECT product_id, product_name, category, price
+        FROM rt.ods_products
+    """)
+    con.execute("""
+        CREATE OR REPLACE VIEW ods_region AS
+        SELECT region_id, region_name
+        FROM rt.ods_region
+    """)
     con.execute("""
         CREATE OR REPLACE VIEW ods_orders AS
         SELECT order_id, user_id, order_date, order_status

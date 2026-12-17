@@ -5,7 +5,7 @@
 支持两个**表名/字段名完全一致**的数据源：
 
 - **offline**：`warehouse_star` 的 6 张 parquet 表
-- **realtime**：`demo_db` 的 ODS 订单/明细 + `rt_dw.dwd_order_detail`（Flink 实时落库）+ 静态维表
+- **realtime**：`demo_db` 的 ODS 订单/明细 + `rt_dw.dwd_order_detail`（Flink 实时落库）+ `rt_dw` 的 CDC 维表
 
 因此同一条 SQL 可以直接在两边执行；`compare` 模式只让 LLM 生成一次 SQL，然后分别跑离线/实时并比对结果。
 
@@ -35,10 +35,11 @@ LLM 最容易犯的错不是语法错，是**给一个看起来正常的错答�
 |---|---|---|
 | `ods_orders` | parquet | MySQL `demo_db.ods_orders` |
 | `ods_order_items` | parquet | MySQL `demo_db.ods_order_items` |
-| `ods_users` / `ods_products` / `ods_region` | parquet | 静态维表，复用 parquet |
-| `dwd_order_detail` | parquet | `rt_dw.dwd_order_detail`（Flink 实时 sink）+ 维表 join |
+| `ods_users` / `ods_products` / `ods_region` | parquet | MySQL `demo_db.ods_*` → Flink CDC → `rt_dw.ods_*`（实时维表） |
+| `dwd_order_detail` | parquet | `rt_dw.dwd_order_detail`（Flink 实时 sink）+ 实时维表 join |
 
 实时 DWD 的落地见 [../stream/README.md](../stream/README.md) 和 `stream/rt_mysql_ddl.sql`；
+实时维表 CDC 见 `stream/rt_dims_ddl.sql`、`stream/load_dims.py`、`stream/dim_cdc.sql`；
 实时连接使用 MySQL 用户 `cdc`（默认密码 `123456`，可用 `MYSQL_HOST` / `MYSQL_PORT` /
 `MYSQL_USER` / `MYSQL_PASSWORD` 覆盖）。DuckDB 的 mysql 扩展需要先装一次：
 
@@ -64,7 +65,7 @@ python -c "import duckdb; duckdb.connect().execute('INSTALL mysql')"
 | 5 个正常查询 | 零误报 |
 | 单次查询耗时 | 离线 7–42 ms；实时（MySQL 视图）约 130 ms |
 | prompt 长度 | 全量 1382 字符 → 路由后 559–862 字符 |
-| 接口测试 | 12 passed（正常 / 空结果 / 坏 SQL / 越权 / 双源对比等） |
+| 接口测试 | 22 passed（正常 / 空结果 / 坏 SQL / 越权 / 双源对比 / 鉴权 / 限流等） |
 
 测试报告：[report.html](report.html)　·　10 题真实 LLM 双边评测：[compare_result.txt](compare_result.txt)
 
@@ -73,7 +74,7 @@ python -c "import duckdb; duckdb.connect().execute('INSTALL mysql')"
 ```bash
 cd ai
 pip install -r requirements.txt
-source ~/.text2sql_env        # LLM_API_KEY / LLM_BASE_URL / LLM_MODEL
+source ~/.text2sql_env        # LLM_API_KEY / TEXT2SQL_API_KEY / RATE_LIMIT_PER_MINUTE
 
 # 离线 / 实时 / 对比
 python main.py "各品类的 GMV 是多少"
@@ -85,18 +86,23 @@ python run_eval.py
 python compare.py
 ```
 
-FastAPI：
+FastAPI（`TEXT2SQL_API_KEY` 必须已导出，否则 `/ask` 返回 503）：
 
 ```bash
+export TEXT2SQL_API_KEY='换成你的 key'
 uvicorn app:app --host 0.0.0.0 --port 8000
 ```
 
 ```bash
 curl -s http://127.0.0.1:8000/health
 curl -s -X POST http://127.0.0.1:8000/ask \
+  -H "X-API-Key: $TEXT2SQL_API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{"question":"各品类的 GMV 是多少","source":"realtime"}'
 ```
+
+`/ask` 需要 `X-API-Key` 请求头；服务端 key 来自 `TEXT2SQL_API_KEY`（未配置返回 503，缺失/错误返回 401）。
+`/health` 保持公开。
 
 接口测试（LLM 用 monkeypatch 固定 SQL，不依赖真实模型）：
 
@@ -125,8 +131,17 @@ pytest --html=report.html --self-contained-html
 | `validation` / `validation_ok` | 5 条断言的问题列表 / 是否全过 |
 
 `source=compare` 返回 `offline`、`realtime` 两个子结果和一个 `consistent` 字段。
-请求体缺字段或 `source` 非法时返回 422；空问题返回 400；缺少 `LLM_API_KEY` 返回 503；
-其它异常返回 500。
+
+鉴权与限流：
+
+| 变量 / 行为 | 说明 |
+|---|---|
+| `TEXT2SQL_API_KEY` | 服务端 API Key；请求头 `X-API-Key` 必须一致。未配置时 `/ask` 返回 503；缺失或错误返回 401 |
+| `RATE_LIMIT_PER_MINUTE` | 每个 API Key 每 60 秒的请求上限，默认 30；超限返回 429 并带 `Retry-After` |
+| `/health` | 公开，不鉴权、不限流 |
+| 限流实现 | 进程内 60 秒固定窗口，`threading.Lock` 保证并发不超发；多 worker / 多实例会各自计数 |
+
+其它状态码：请求体缺字段或 `source` 非法 422；空问题 400；缺少 `LLM_API_KEY` 503；其它异常 500。
 
 ## 结构
 
@@ -151,7 +166,7 @@ pytest --html=report.html --self-contained-html
 
 - **只在 6 张表 + 已知口径内可靠**，超出范围会生成错误 SQL
 - **不识别口径陷阱**：问「2 月到 3 月哪些品类增长」，它会答"全部增长"——但 3 月比 2 月多 3 天，这是日历效应，不是业务增长
-- **实时源的维度表是静态复用**：用户/商品/地区维表来自离线 parquet，不是 CDC 同步的；实时只有订单/明细和 DWD 是真实时链路
-- **实时源当前是快照回放**：按日 `GROUP BY` 是连续聚合、不是事件时间窗口；实时数据是 2026-01-01~03-31 的快照
+- **实时维表由 CDC 同步**：`demo_db.ods_*` → Flink CDC → `rt_dw.ods_*`；但 `demo_db` 的维表初始数据仍由 `load_dims.py` 从离线 parquet 灌入，不是在线业务系统
+- **实时源当前是快照回放**：按日 `GROUP BY` 是连续聚合；事件时间窗口另用排序回放 + watermark 验证（见 `stream/README.md`），实时数据是 2026-01-01~03-31 的快照
 - **测试里的 LLM 被 mock**：保证确定性；真实模型评测用 `compare.py`，结果受模型波动影响
-- **FastAPI 目前没有鉴权 / 限流 / 审计**；`SELECT` 防护只是应用层的白名单，生产环境还要数据库只读账号与网络隔离
+- **FastAPI 已有单 Key 鉴权与进程内限流**，但还没做审计日志 / 多 Key 轮换 / 分布式限流；`SELECT` 防护只是应用层的白名单，生产环境还要 TLS、数据库只读账号与网络隔离

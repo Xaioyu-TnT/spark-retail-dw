@@ -1,18 +1,34 @@
 """FastAPI 服务：把自然语言取数包成 /ask 接口。
 
+鉴权与限流（环境变量）：
+    TEXT2SQL_API_KEY       服务端 API Key，请求头 X-API-Key 必须与之一致；
+                           未配置时 /ask 返回 503，缺失或错误返回 401。
+    RATE_LIMIT_PER_MINUTE  每个 API Key 每 60 秒最多请求次数，默认 30；
+                           超限返回 429，并带 Retry-After（秒）。
+    GET /health 公开，不鉴权也不限流。
+
 启动：
     cd ai
     source ~/.text2sql_env
+    export TEXT2SQL_API_KEY=your-secret
     uvicorn app:app --host 0.0.0.0 --port 8000
 """
+import math
+import os
+import secrets
+import threading
+import time
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
 import service
 
 app = FastAPI(title="Text2SQL 取数服务", version="1.0.0")
+
+DEFAULT_RATE_LIMIT_PER_MINUTE = 30
+RATE_LIMIT_WINDOW_SECONDS = 60
 
 
 class AskRequest(BaseModel):
@@ -22,12 +38,103 @@ class AskRequest(BaseModel):
     )
 
 
+def _configured_api_key():
+    """服务端配置的 API Key；未设置或只有空白时视为未配置。"""
+    return os.getenv("TEXT2SQL_API_KEY", "").strip() or None
+
+
+def _rate_limit_per_minute():
+    """每个 key 每分钟的额度；未设置或非法值回退到默认 30。"""
+    raw = os.getenv("RATE_LIMIT_PER_MINUTE", "").strip()
+    if not raw:
+        return DEFAULT_RATE_LIMIT_PER_MINUTE
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_RATE_LIMIT_PER_MINUTE
+    return value if value > 0 else DEFAULT_RATE_LIMIT_PER_MINUTE
+
+
+class RateLimiter:
+    """按 key 计数的 60 秒固定窗口限流器，线程安全。
+
+    窗口从该 key 的第一次请求开始计时：窗口内前 limit 次放行，之后拒绝并给出
+    需要等待的秒数；窗口满 60 秒后计数自动清零。读写计数都在锁内完成，避免
+    FastAPI 线程池并发时"读-改-写"交错导致超发。
+    """
+
+    def __init__(self, window_seconds: int = RATE_LIMIT_WINDOW_SECONDS):
+        self.window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._windows: dict[str, tuple[float, int]] = {}
+
+    def reset(self) -> None:
+        """清空所有 key 的计数（测试隔离、运维重置用）。"""
+        with self._lock:
+            self._windows.clear()
+
+    def hit(self, key: str, limit: int, now: float | None = None) -> tuple[bool, int]:
+        """记一次请求，返回 (是否放行, 建议等待秒数)；now 可注入以便测试窗口边界。"""
+        if now is None:
+            now = time.monotonic()
+        with self._lock:
+            window_start, count = self._windows.get(key, (now, 0))
+            if now - window_start >= self.window_seconds:
+                window_start, count = now, 0
+            if count >= limit:
+                # 窗口内额度已用完：保持原窗口起点，算出还要等多久
+                self._windows[key] = (window_start, count)
+                retry_after = max(
+                    1, math.ceil(self.window_seconds - (now - window_start))
+                )
+                return False, retry_after
+            self._windows[key] = (window_start, count + 1)
+            return True, 0
+
+
+limiter = RateLimiter()
+
+
+def _authenticate(request: Request) -> str:
+    """校验 X-API-Key；服务端未配置 key → 503，缺失/错误 → 401。"""
+    expected = _configured_api_key()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="服务端未配置 TEXT2SQL_API_KEY，/ask 暂不可用；请配置该环境变量后重启服务",
+        )
+    provided = request.headers.get("X-API-Key", "")
+    # 用 bytes 比较：既保持恒定时间，也避免非 ASCII 字符触发 compare_digest 的 TypeError
+    if not provided or not secrets.compare_digest(
+        provided.encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise HTTPException(status_code=401, detail="缺少或错误的 X-API-Key 请求头")
+    return provided
+
+
+def _authorize(request: Request) -> str:
+    """先鉴权、再限流：401/503 不消耗额度；超限时 429 并带 Retry-After。"""
+    api_key = _authenticate(request)
+    limit = _rate_limit_per_minute()
+    allowed, retry_after = limiter.hit(api_key, limit)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"请求过于频繁：每个 API Key 每 {RATE_LIMIT_WINDOW_SECONDS} 秒最多 "
+                f"{limit} 次，请在 {retry_after} 秒后重试"
+            ),
+            headers={"Retry-After": str(retry_after)},
+        )
+    return api_key
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
 
 
-@app.post("/ask")
+@app.post("/ask", dependencies=[Depends(_authorize)])
 def ask(req: AskRequest):
     try:
         return service.ask(req.question.strip(), req.source)
