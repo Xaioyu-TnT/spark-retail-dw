@@ -11,10 +11,15 @@ CREATE TABLE dwd_src (
   item_id INT,
   user_id INT,
   product_id INT,
-  order_date STRING,
+  category STRING,
+  region_name STRING,
+  order_status STRING,
   quantity INT,
   unit_price DOUBLE,
   amount DOUBLE,
+  age_group STRING,
+  order_date STRING,
+  event_time STRING,
   PRIMARY KEY (order_id, item_id) NOT ENFORCED
 ) WITH (
   'connector' = 'upsert-kafka',
@@ -59,6 +64,7 @@ CREATE TEMPORARY VIEW dws_daily AS
 SELECT order_date AS dt,
        SUM(amount) AS gmv
 FROM dwd_src
+WHERE order_id > 0
 GROUP BY order_date;
 
 BEGIN STATEMENT SET;

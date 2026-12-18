@@ -25,3 +25,17 @@ LEFT JOIN (
   GROUP BY order_date
 ) d ON a.dt = d.dt
 WHERE d.dt IS NULL;
+
+-- 新增事件时间 / DWD 维表字段复核：均为 0 行异常
+SELECT 'dwd_event_time_nulls' AS item, COUNT(*) AS rows_cnt
+FROM rt_dw.dwd_order_detail WHERE event_time IS NULL
+UNION ALL
+SELECT 'dwd_event_time_bad_date', COUNT(*)
+FROM rt_dw.dwd_order_detail WHERE DATE(event_time) <> order_date
+UNION ALL
+SELECT 'dwd_dims_nulls', COUNT(*)
+FROM rt_dw.dwd_order_detail
+WHERE category IS NULL OR region_name IS NULL OR age_group IS NULL;
+
+SELECT 'age_group_dist' AS item, age_group AS grp, COUNT(*) AS rows_cnt
+FROM rt_dw.dwd_order_detail GROUP BY age_group ORDER BY age_group;

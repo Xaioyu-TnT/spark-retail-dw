@@ -13,7 +13,7 @@ TABLE_DESC = {
     "ods_products": "商品维表，一商品一行，category 为品类（共 6 类）",
     "ods_region": "地区维表，6 行，region_id 关联",
     "dwd_order_detail": "DWD 明细宽表，已 join 好订单/明细/商品/用户/地区；"
-                        "含 category、region_name、amount（= quantity*unit_price）；只含 paid 订单",
+                        "含 category、region_name、age_group、amount（= quantity*unit_price）；只含 paid 订单",
 }
 
 # 全局口径，模型必须知道

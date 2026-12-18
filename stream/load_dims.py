@@ -3,7 +3,7 @@
 """把离线维表 parquet 灌入 MySQL demo_db，供 Flink CDC 实时同步到 rt_dw。
 
 链路：
-    离线 parquet（warehouse_star/ods_users、ods_products、ods_region）
+    离线 parquet（warehouse_v2/ods_users、ods_products、ods_region）
         │  本脚本：DuckDB 读 parquet + DuckDB MySQL 扩展写 MySQL
         ▼
     demo_db.ods_users / ods_products / ods_region      ← MySQL binlog 源
@@ -32,7 +32,7 @@
 用法（VM 上，仓库根目录）：
   ~/projects/text2sql/.venv/bin/python stream/load_dims.py
   ~/projects/text2sql/.venv/bin/python stream/load_dims.py \\
-      --parquet-root /home/data/bigdata/jobs/warehouse_star \\
+      --parquet-root /home/data/bigdata/jobs/warehouse_v2 \\
       --host localhost --port 3306 --user root --password 123456
 
 常用选项：
@@ -51,7 +51,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_PARQUET_ROOT = "/home/data/bigdata/jobs/warehouse_star"
+DEFAULT_PARQUET_ROOT = "/home/data/bigdata/jobs/warehouse_v2"
 DDL_FILE = Path(__file__).resolve().with_name("rt_dims_ddl.sql")
 
 

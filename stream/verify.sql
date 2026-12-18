@@ -6,6 +6,13 @@ SELECT 'orders' AS table_name, COUNT(*) AS rows_cnt FROM ods_orders
 UNION ALL
 SELECT 'items', COUNT(*) FROM ods_order_items;
 
+-- 事件时间：应为 90 天、无空值、event_time 的日期与 order_date 一致
+SELECT 'event_time_days' AS item, COUNT(DISTINCT DATE(event_time)) AS value FROM ods_orders
+UNION ALL
+SELECT 'event_time_nulls', COUNT(*) FROM ods_orders WHERE event_time IS NULL
+UNION ALL
+SELECT 'event_time_bad_date', COUNT(*) FROM ods_orders WHERE DATE(event_time) <> order_date;
+
 SELECT ROUND(SUM(i.quantity * i.unit_price), 2) AS paid_gmv
 FROM ods_orders o
 JOIN ods_order_items i ON o.order_id = i.order_id

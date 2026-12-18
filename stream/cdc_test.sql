@@ -7,6 +7,7 @@ CREATE TABLE orders (
   order_id INT,
   user_id INT,
   order_date DATE,
+  event_time TIMESTAMP(3),
   order_status STRING,
   PRIMARY KEY (order_id) NOT ENFORCED
 ) WITH (
@@ -24,6 +25,7 @@ CREATE TABLE print_sink (
   order_id INT,
   user_id INT,
   order_date DATE,
+  event_time TIMESTAMP(3),
   order_status STRING
 ) WITH ('connector' = 'print');
 

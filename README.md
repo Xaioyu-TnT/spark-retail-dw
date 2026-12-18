@@ -7,7 +7,8 @@
 实时 GMV = 离线 GMV = **931,323,579.76**。
 
 再往上是自然语言取数层：LLM 生成 DuckDB SQL、自报假设、过 5 条断言；离线与实时两套
-同名表让同一句问题可以双边执行对比；FastAPI 暴露 `/ask`（X-API-Key + 限流），pytest 覆盖 22 个用例。
+同名表让同一句问题可以双边执行对比；FastAPI 暴露 `/ask`（多 Key + 按 Key 限流 + 审计日志 +
+可选 HTTPS），pytest 覆盖 52 个用例。
 
 ![数据看板](docs/dashboard.png)
 
@@ -23,10 +24,11 @@
 | 可视化 | ADS 同步 MySQL → matplotlib 六宫格 | 6 张图，PNG 直出 |
 | 实时链路 | MySQL CDC → Kafka → Flink 分层（DWD 明细 / DWS 按日 / ADS）；DWD/ADS 落 MySQL | 90 天 GMV **931,323,579.76**，与离线一致 |
 | 实时维表 CDC | `demo_db` 用户/商品/地区 → Flink CDC → `rt_dw` 维表 | 20,000 / 200 / 6 行；增删改验证通过 |
-| 事件时间窗口 | 排序回放 + watermark + 1 天 TUMBLE | 90 天；931,323,579.76；与 DWS 逐日差异 0 |
+| DWD 维表关联 | DWD 作业内 JDBC lookup join 读 `rt_dw.ods_*`，直接补齐 category / region_name / age_group | 120,322 行维表字段全非空；AI 层不再 join |
+| 事件时间窗口 | 源表补齐 `event_time`（日内时间）→ DWD → watermark + 1 天 TUMBLE | 90 天；931,323,579.76；与 DWS 逐日差异 0 |
 | 实时 BI | 实时 vs 离线日 GMV 对账看板 | 90 天；最大日差 2.79e-08 元；0 天超阈值 |
 | 自然语言取数 | LLM 生成 DuckDB SQL + 5 条断言 + SELECT-only 防护；离线/实时/对比 | 10/10；3 个坏 SQL 全拦；双边 10/10 |
-| 服务与测试 | FastAPI `/ask`（API Key + 限流）+ pytest 接口自动化 | 22 passed；报告 [`ai/report.html`](ai/report.html) |
+| 服务与测试 | FastAPI `/ask`（多 Key + 限流 + 审计日志 + 可选 HTTPS）+ pytest 接口自动化 | 52 passed；报告 [`ai/report.html`](ai/report.html) |
 
 ## 2. 架构
 
@@ -49,15 +51,17 @@
 实时链路：
 
 ```
-MySQL 8.0（demo_db：ods_orders 100,000 / ods_order_items 200,008）
+MySQL 8.0（demo_db：ods_orders 100,000 含 event_time / ods_order_items 200,008）
       │ Flink CDC 3.4.0（读 binlog）
       ▼
 Kafka ODS（ods_orders_cdc / ods_order_items_cdc）
-      │ DWD：双流 join、过滤 paid → dwd_order_detail（120,322 行）
+      │ DWD：双流 join、过滤 paid、JDBC lookup rt_dw 维表、带 event_time
+      │      → dwd_order_detail（120,322 行；含 category/region_name/age_group/event_time）
       ▼
 Kafka DWD（dwd_order_detail，upsert-kafka）
-      │ DWS：按 order_date 汇总 → dws_daily_gmv（90 个 dt）
-      ├──► ADS：print 日 GMV
+      ├──► DWS：按 order_date 汇总 → dws_daily_gmv（90 个 dt）
+      ├──► 事件时间窗口：event_time + 95 天 watermark + 1 天 TUMBLE → 90 天
+      ├──► ADS：print 日 GMV + MySQL rt_dw.ads_daily_gmv
       └──► 流批对账：离线 DWD 重算 GMV = 931,323,579.76（一致）
 ```
 
@@ -69,9 +73,9 @@ Kafka DWD（dwd_order_detail，upsert-kafka）
 AI 取数层：
 
 ```
-offline parquet ─┐
-                 ├─ DuckDB 同名 6 表 ─ LLM 生成 SQL → 5 条断言 → CLI / FastAPI(/ask)
-realtime MySQL ──┘
+offline parquet（warehouse_v2） ─┐
+                                ├─ DuckDB 同名 6 表（统一 12 列）→ LLM 生成 SQL → 5 条断言 → CLI / FastAPI(/ask)
+realtime MySQL（rt_dw） ────────┘
 ```
 
 `--source offline|realtime|compare` 选择数据源；详见 [`ai/README.md`](ai/README.md)。
@@ -225,16 +229,17 @@ check_quality（SSH 回宿主机，5 条断言，9s）
 ## 8. 实时链路（MySQL CDC → Kafka → Flink 分层）
 
 在离线数仓之外补的实时链路：MySQL 8.0 的 `ods_orders` / `ods_order_items` 经 Flink CDC
-读 binlog 写入 Kafka ODS；Flink SQL 再做 DWD（明细）→ DWS（按日）→ ADS。DWD 与 ADS
-同时经 JDBC sink 落到 MySQL `rt_dw`。
+读 binlog 写入 Kafka ODS；Flink SQL 再做 DWD（明细 + JDBC lookup 维表 + event_time）→
+DWS（按日）→ ADS。DWD 与 ADS 同时经 JDBC sink 落到 MySQL `rt_dw`。
 
 | 层 | 结果 |
 |---|---|
 | ODS | `ods_orders_cdc` 100,000 / `ods_order_items_cdc` 200,008 |
-| DWD | Kafka + MySQL 各 120,322 行；`SUM(amount)` = 931,323,579.76 |
-| DWS | Kafka 90 个 `dt`，逐日 GMV 合计 931,323,579.76 |
+| DWD | Kafka + MySQL 各 120,322 行；`SUM(amount)` = 931,323,579.76；含 event_time 与维表字段 |
+| DWD 维表字段 | category / region_name / age_group 全部非空（DWD 作业内 lookup `rt_dw.ods_*`） |
+| DWS | Kafka 90 个 `dt`，逐日 GMV 合计 931,323,579.76（过滤 0 元哨兵） |
 | ADS | print + MySQL `rt_dw.ads_daily_gmv` 90 行；与 DWD 逐日差异 0 |
-| 事件时间窗口 | 回放 topic + watermark + TUMBLE：90 个日窗口，合计 931,323,579.76 |
+| 事件时间窗口 | 读 DWD 的 `event_time`，95 天 watermark bootstrap + 1 天 TUMBLE：90 个日窗口，合计 931,323,579.76 |
 | 维表 CDC | `demo_db.ods_users/products/region` → Flink CDC → `rt_dw`：20,000 / 200 / 6 行 |
 | BI 对账 | 实时 vs 离线日 GMV 看板：90 天，最大日差 2.79e-08 元，0 天超阈值 |
 | 自动质量门 | `scripts/realtime_quality_gate.py`：源库/DWD/ADS/事件窗口/维表共 29 项 | 29/29 PASS，退出码 0 |
@@ -247,14 +252,16 @@ check_quality（SSH 回宿主机，5 条断言，9s）
 ## 9. 自然语言取数与服务
 
 `ai/` 下是 Text2SQL 取数层：中文问题 → 路由选表 → LLM 生成 DuckDB SQL + 自报假设 → 5 条断言校验。
-支持离线 parquet 与实时 MySQL 两套**表名/字段完全一致**的数据源，因此同一条 SQL 可在两边执行：
+离线源用 `warehouse_v2`，实时源用 MySQL `rt_dw`；两边通过显式列投影统一为 12 列（DWD 隐去 event_time），
+因此同一条 SQL 可在两边执行：
 
 - `--source offline|realtime|compare`：对比模式只生成一次 SQL，两边各跑一次并逐行比对
 - SQL 防护：只允许单条 SELECT / WITH，DDL/DML、多语句、`read_*` / `*_scan` / `parquet_*` / `query` 等外部读取与动态 SQL 会被拒绝；DuckDB 查询阶段关闭外部文件访问（离线仅放行项目数据目录，实时只用 MySQL）
-- FastAPI：`GET /health`、`POST /ask`（请求体 `{question, source}`）；`/ask` 需要 `X-API-Key`，
-  每个 Key 60 秒窗口限流（默认 30 次，429 + `Retry-After`）
-- 测试：22 个 pytest 用例覆盖正常、空结果、坏 SQL、越权、双源对比、鉴权与限流；报告在 `ai/report.html`
-- 实测：离线 10/10；同一 SQL 离线/实时双边 10/10；接口测试 22 passed
+- FastAPI：`GET /health`、`POST /ask`（请求体 `{question, source}`）；`/ask` 支持多 Key
+  （`TEXT2SQL_API_KEYS`，兼容旧 `TEXT2SQL_API_KEY`）、按 Key 60 秒窗口限流（默认 30 次，
+  429 + `Retry-After`）、每次请求写审计 JSONL 并返回 `X-Request-ID`；`run_https.sh` 可本地 HTTPS
+- 测试：**52 个 pytest 用例**覆盖正常/空结果/坏 SQL/越权/双源对比/鉴权/限流/多 Key/审计等；报告在 `ai/report.html`
+- 实测：离线 10/10；同一 SQL 离线/实时双边 10/10；接口测试 52 passed
 
 完整说明、接口字段与限制见 [`ai/README.md`](ai/README.md)。
 
@@ -264,10 +271,13 @@ check_quality（SSH 回宿主机，5 条断言，9s）
 - 运行在 local 模式，未验证 YARN/K8s 提交；已用 DolphinScheduler 编排「增量 ETL → 质量校验」，
   但还没有做生产级高可用、告警和重试演练。
 - 实时链路 DWD / DWS 已落 Kafka，DWD / ADS / 维表 / 窗口结果已落 MySQL；ADS 保留 print。
-  主 DWS 仍是按日连续聚合；事件时间窗口已用排序回放 + watermark 验证，生产还需真实事件时间、
-  乱序与迟到处理。维表源由 `load_dims.py` 从离线 parquet 初始化，增删改由 Flink CDC 同步。
-- Text2SQL 测试里的 LLM 被 mock 以保证确定性；FastAPI 已有单 Key 鉴权和进程内限流，
-  但还没做审计日志、多 Key 轮换、TLS 和分布式限流。SQL 防护是静态规则 + DuckDB 查询阶段
-  关闭外部访问，不是完整 SQL 解析器；生产仍要只读账号与网络隔离。
+  主 DWS 仍是按日连续聚合；事件时间窗口读源表补充的 `event_time`，历史快照乱序用 95 天
+  watermark bootstrap + 0 元哨兵收卷，**不是接入了真实线上埋点**；生产要换成真实业务事件时间、
+  分钟级 watermark 与迟到/乱序处理。DWD 通过 JDBC lookup join 读取 CDC 同步后的 `rt_dw` 维表，
+  严格说不是把维表流 temporal join 进 DWD；维表源由 `load_dims.py` 从离线 parquet 初始化。
+- Text2SQL 测试里的 LLM 被 mock 以保证确定性；FastAPI 已支持多 Key（环境变量配置）、
+  按 Key 进程内限流、JSONL 审计和可选自签 HTTPS，但仍没有在线轮换/吊销、集中限流、审计轮转、
+  TLS 正式证书和分布式限流。SQL 防护是静态规则 + DuckDB 查询阶段关闭外部访问，不是完整
+  SQL 解析器；生产仍要只读账号与网络隔离。
 - 零售数据集为「UCI Online Retail schema 的同分布合成数据」：公开数据集下载受限（约 10 KB/s
   且不支持断点续传，30 分钟未取到完整包），故用幂律分布 + 季节波动模拟，ETL 可直接切真实文件。

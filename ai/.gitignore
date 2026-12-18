@@ -1,0 +1,6 @@
+# 本地生成的自签证书与私钥（仅用于本地 HTTPS 测试）
+certs/
+# 审计日志（默认路径 ai/logs/ask_audit.jsonl）
+logs/
+# pytest 缓存
+.pytest_cache/

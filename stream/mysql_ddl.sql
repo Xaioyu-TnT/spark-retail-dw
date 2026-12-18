@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS ods_orders (
   order_id INT NOT NULL,
   user_id INT DEFAULT NULL,
   order_date DATE DEFAULT NULL,
+  event_time DATETIME(3) NOT NULL,
   order_status TEXT,
   PRIMARY KEY (order_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

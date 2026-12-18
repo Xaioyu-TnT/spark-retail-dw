@@ -1,6 +1,7 @@
 import os
 import pathlib
 import sys
+import tempfile
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,8 +12,13 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 # 测试用鉴权配置：必须在 import app 之前写入环境变量
 TEST_API_KEY = "test-api-key"
 os.environ["TEXT2SQL_API_KEY"] = TEST_API_KEY
-# 清掉外部可能传入的限流配置，用例默认按 30 次/分钟执行
+# 清掉外部可能传入的多 Key / 限流配置，用例默认只启用旧单 Key、30 次/分钟
+os.environ.pop("TEXT2SQL_API_KEYS", None)
 os.environ.pop("RATE_LIMIT_PER_MINUTE", None)
+# 审计日志先指向临时目录，保证任何请求都不会落进仓库；每个用例再由 audit_file 隔离
+os.environ["AUDIT_LOG_PATH"] = str(
+    pathlib.Path(tempfile.mkdtemp(prefix="text2sql-audit-")) / "ask_audit.jsonl"
+)
 
 import app as app_module  # noqa: E402
 
@@ -35,6 +41,14 @@ def reset_rate_limiter():
     app_module.limiter.reset()
     yield
     app_module.limiter.reset()
+
+
+@pytest.fixture(autouse=True)
+def audit_file(tmp_path, monkeypatch):
+    """每个用例使用独立审计日志文件（并返回其 Path），避免用例间与仓库互相影响。"""
+    path = tmp_path / "ask_audit.jsonl"
+    monkeypatch.setenv("AUDIT_LOG_PATH", str(path))
+    return path
 
 
 @pytest.fixture

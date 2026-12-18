@@ -1,22 +1,25 @@
 # 实时链路（MySQL CDC → Kafka → Flink 分层 DWD / DWS / ADS）
 
 在离线数仓之上补的一条实时链路：MySQL 8.0 的 `ods_orders` / `ods_order_items` 经 Flink CDC
-读 binlog 写入 Kafka ODS；Flink SQL 再做 **DWD（明细）→ DWS（按日汇总）→ ADS（报表输出）**。
+读 binlog 写入 Kafka ODS；Flink SQL 再做 **DWD（双流 join + 维表 lookup + event_time）→
+DWS（按日连续聚合）→ ADS**；另有一条 **事件时间 TUMBLE 窗口** 从 DWD 的 `event_time` 出发计算 1 天窗口。
 
-**实测结果**：DWD 120,322 行；DWS / ADS 最终 90 天 GMV 合计 **931,323,579.76**，与离线 DWD
-重算结果完全一致。
+**实测结果**：DWD 120,322 行（含 category / region_name / age_group / event_time）；
+DWS / ADS 最终 90 天 GMV 合计 **931,323,579.76**；事件时间窗口同样 90 天、
+**931,323,579.76**，与连续聚合逐日差异 0。
 
-## 结果（2026-12-17 ~ 12-18 实测）
+## 结果（2026-12-18 实测）
 
 | 层 | 介质 | 结果 |
 |---|---|---|
 | ODS | Kafka `ods_orders_cdc` / `ods_order_items_cdc` | 100,000 / 200,008 行 |
-| DWD | Kafka `dwd_order_detail`（upsert-kafka，PK `order_id,item_id`） | 120,322 行；`SUM(amount)` = **931,323,579.76**；90 个日期 |
-| DWD（MySQL） | `rt_dw.dwd_order_detail`（JDBC sink，upsert） | 120,322 行；`SUM(amount)` = **931,323,579.76** |
+| DWD | Kafka `dwd_order_detail`（upsert-kafka，PK `order_id,item_id`） | 120,322 行 + 1 条 0 元哨兵；`SUM(amount)` = **931,323,579.76**；90 个日期；含 event_time / 维表字段 |
+| DWD（MySQL） | `rt_dw.dwd_order_detail`（JDBC sink，upsert） | 120,322 行；`SUM(amount)` = **931,323,579.76**；维表字段、event_time 均非空 |
 | DWS | Kafka `dws_daily_gmv`（upsert-kafka，PK `dt`） | 最终 90 个 `dt`；逐日 GMV 合计 **931,323,579.76** |
 | ADS | print + `rt_dw.ads_daily_gmv`（JDBC sink） | 最终 90 个日值；合计 **931,323,579.76**；与 DWD 逐日差异 0 |
-| 事件时间窗口 | `rt_dw.dws_daily_gmv_window`（JDBC sink） | 90 个 1 天 TUMBLE 窗口；合计 **931,323,579.76**；与 DWS 逐日差异 0 |
+| 事件时间窗口 | `rt_dw.dws_daily_gmv_window`（JDBC sink） | 读 DWD 的 `event_time`，1 天 TUMBLE；90 个窗口；合计 **931,323,579.76**；与 DWS 逐日差异 0 |
 | 实时维表 CDC | `demo_db.ods_users/products/region` → Flink CDC → `rt_dw.ods_*` | 20,000 / 200 / 6 行；源/目标逐列一致；增删改验证通过 |
+| DWD 维表关联 | Flink DWD 内 JDBC lookup join 读取 `rt_dw.ods_*` | 120,322 行 category / region_name / age_group 均非空；AI 层不再临时 join |
 | 源库复核 | MySQL `verify.sql` | 90 天日 GMV 与 DWS 逐日一致；最大浮点差 2.8e-08 |
 | BI 对账图 | `docs/rt_dashboard.png` | 90 天逐日对齐；最大日差 2.79e-08 元；0 天超阈值 |
 
@@ -25,16 +28,18 @@
 ## 架构
 
 ```
-MySQL 8.0（demo_db：ods_orders 100,000 / ods_order_items 200,008）
+MySQL 8.0（demo_db：ods_orders 100,000 / ods_order_items 200,008；ods_orders 含 event_time）
       │  Flink CDC 3.4.0（读 binlog，debezium-json）
       ▼
 Kafka ODS：ods_orders_cdc / ods_order_items_cdc
       │  stream/dwd_order_detail.sql：双流 join、WHERE paid、amount = quantity * unit_price
+      │  维表 lookup：JDBC join rt_dw.ods_users / ods_products / ods_region
+      │  （维表数据由 dim_cdc.sql 从 demo_db 实时 CDC 同步；DWD 直接补齐 category/region/age_group）
       ▼
-Kafka DWD：dwd_order_detail（120,322 行；upsert-kafka，PK order_id,item_id）
+Kafka DWD：dwd_order_detail（120,322 行；upsert-kafka，PK order_id,item_id；含 event_time）
       ├──► MySQL DWD：rt_dw.dwd_order_detail（JDBC sink，120,322 行）
       │
-      │  stream/dws_ads_daily_gmv.sql：GROUP BY order_date，SUM(amount)
+      │  stream/dws_ads_daily_gmv.sql：GROUP BY order_date，SUM(amount)；过滤哨兵
       ├──► Kafka DWS：dws_daily_gmv（90 个 dt；upsert-kafka，PK dt）
       └──► ADS：print 日 GMV + MySQL rt_dw.ads_daily_gmv（90 行）
                 │
@@ -44,11 +49,16 @@ Kafka DWD：dwd_order_detail（120,322 行；upsert-kafka，PK order_id,item_id�
 MySQL demo_db.ods_users / ods_products / ods_region
       │  Flink CDC（3 路 source → 3 路 JDBC sink，一个作业）
       ▼
-rt_dw.ods_users / ods_products / ods_region（Text2SQL 实时维表，列/主键与源表一致）
+rt_dw.ods_users / ods_products / ods_region
+      ├──► DWD lookup join（直接补齐 DWD 维表字段）
+      └──► Text2SQL 的实时维表视图
 
 事件时间窗口：
-dwd_order_event_replay（按 order_date 排序的 120,323 条回放）
-      │  TUMBLE 1 天 + watermark → rt_dw.dws_daily_gmv_window（90 天）
+DWD upsert topic（event_time 已写入；历史快照按主键顺序到达，事件时间顺序是乱的）
+      │  WATERMARK 95 天（历史 bootstrap 容忍乱序）+ TUMBLE 1 天
+      │  末尾追加 2026-07-15 的 0 元哨兵推进 watermark
+      ▼
+rt_dw.dws_daily_gmv_window（90 天；与连续聚合逐日差异 0）
 ```
 
 ## 文件
@@ -57,20 +67,21 @@ dwd_order_event_replay（按 order_date 排序的 120,323 条回放）
 |---|---|
 | `cdc_kafka.sql` | MySQL `ods_orders` → Kafka `ods_orders_cdc`（ODS） |
 | `cdc_order_items.sql` | MySQL `ods_order_items` → Kafka `ods_order_items_cdc`（ODS） |
-| `dwd_order_detail.sql` | Kafka ODS 双流 join、过滤 paid → Kafka DWD + MySQL DWD（两路 sink） |
-| `dws_ads_daily_gmv.sql` | Kafka DWD → DWS（按日 upsert）+ ADS（print + MySQL 日 GMV） |
+| `dwd_order_detail.sql` | Kafka ODS 双流 join、过滤 paid、lookup rt_dw 维表、带 event_time → Kafka DWD + MySQL DWD |
+| `dws_ads_daily_gmv.sql` | Kafka DWD → DWS（按日 upsert）+ ADS（print + MySQL 日 GMV）；过滤 0 元哨兵 |
 | `gmv_job.sql` | 一步版老链路（直接读 ODS → 按日 GMV → print）；用于对照，**不要和分层版同时跑** |
 | `cdc_test.sql` | 连通性冒烟测试：只读 `ods_orders` 直接 print，不经过 Kafka |
-| `mysql_ddl.sql` | 源库两张表的 DDL（与 VM 上实际 MySQL 表一致） |
-| `rt_mysql_ddl.sql` | 实时层 MySQL 落地表的 DDL：`rt_dw.dwd_order_detail` / `rt_dw.ads_daily_gmv` |
+| `mysql_ddl.sql` | 源库两张表的 DDL；`ods_orders` 新增 `event_time DATETIME(3)` |
+| `backfill_event_time.py` | 给已有 `demo_db.ods_orders` 加列并按 `order_date + hash(order_id)` 回填确定性日内时间；幂等 |
+| `rt_mysql_ddl.sql` | 实时层 MySQL 落地表的 DDL：`rt_dw.dwd_order_detail`（含 event_time + 维表字段 / age_group） / `rt_dw.ads_daily_gmv` |
 | `verify.sql` | 源库侧的 90 天 GMV / 行数复核 SQL |
 | `verify_rt_mysql.sql` | 实时层 MySQL 落地复核：行数、总额、DWD/ADS 逐日差异 |
 | `rt_dims_ddl.sql` | 维表 CDC 建表：`demo_db` 源维表 + `rt_dw` 目标维表（2 库 × 3 表） |
 | `load_dims.py` | 离线 parquet → `demo_db` 三维表（幂等）；自动执行维表 DDL 并逐行复核 |
 | `dim_cdc.sql` | 3 个 MySQL CDC source → 3 个 JDBC sink（一个作业，`rt_dw.ods_*`） |
 | `verify_dims.sql` | 维表行数、逐列差异、CRC32 指纹与增量验证 SQL |
-| `dws_daily_gmv_window.sql` | 事件时间窗口：读按日期排序的回放 topic，1 天 TUMBLE + watermark，写 `rt_dw.dws_daily_gmv_window` |
-| `window_replay.py` | 从 `rt_dw.dwd_order_detail` 生成按日期排序的 JSONL 回放文件（含 4/1 哨兵） |
+| `dws_daily_gmv_window.sql` | 事件时间窗口：读 DWD upsert topic 的 `event_time`，95 天 watermark + 1 天 TUMBLE，写 `rt_dw.dws_daily_gmv_window` |
+| `event_time_flush.py` | 输出 key\|value 格式的 0 元哨兵，推送到 DWD topic 以关闭最后一天窗口 |
 | `rt_window_ddl.sql` | 事件时间窗口结果表的 DDL |
 | `verify_window.sql` | 事件时间窗口结果复核：90 天 / 总额 / 与 DWS 逐日差异 |
 | `realtime_dashboard.py` | 实时 vs 离线日 GMV 对账 BI 看板（读两张 GMV 表并校验） |
@@ -102,7 +113,16 @@ dwd_order_event_replay（按 order_date 排序的 120,323 条回放）
 docker run -d --name kafka -p 9092:9092 \
   -e KAFKA_HEAP_OPTS="-Xmx512m -Xms512m" apache/kafka:latest
 
-# 1) 建 rt_dw 落地表（DWD + ADS）和 topic：ODS 两个；DWD / DWS 两个用 compact
+# 1) 给源表加 event_time（幂等；已有 event_time 也会重算回填）
+~/sparkenv/bin/python stream/backfill_event_time.py
+
+# 2) 先准备维表（DWD 的 lookup join 会读 rt_dw.ods_*）
+~/projects/text2sql/.venv/bin/python stream/load_dims.py
+# 起 Flink 后先提交维表 CDC（若 rt_dw 维表数据已在，可跳过）
+~/flink-1.20.6/bin/start-cluster.sh
+~/flink-1.20.6/bin/sql-client.sh -f stream/dim_cdc.sql
+
+# 3) 建 rt_dw 落地表（DWD + ADS）和 topic：ODS 两个；DWD / DWS 两个用 compact
 docker exec -i mysql8 mysql -uroot -p123456 < stream/rt_mysql_ddl.sql
 for t in ods_orders_cdc ods_order_items_cdc; do
   docker exec -i kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
@@ -114,21 +134,25 @@ for t in dwd_order_detail dws_daily_gmv; do
     --config cleanup.policy=compact
 done
 
-# 2) 起 Flink（standalone）
-~/flink-1.20.6/bin/start-cluster.sh
-jps    # 应看到 JobManager（StandaloneSessionClusterEntrypoint）+ TaskManager
-
-# 3) 提交链路（在仓库根目录；如果 ODS topic 已有数据，前两个 CDC 作业可跳过）
+# 4) 提交链路（在仓库根目录；如果 ODS topic 已有数据，前两个 CDC 作业可跳过）
 cd ~/spark-retail-dw
 ~/flink-1.20.6/bin/sql-client.sh -f stream/cdc_kafka.sql
 ~/flink-1.20.6/bin/sql-client.sh -f stream/cdc_order_items.sql
 # 等 ODS 两个 topic 的 offset 到 100,000 / 200,008，再提交 DWD
 ~/flink-1.20.6/bin/sql-client.sh -f stream/dwd_order_detail.sql
-# 等 dwd_order_detail 的 offset 到 120,322，再提交 DWS / ADS
+# 等 dwd_order_detail 的 offset 到 120,322（DWD 完成；注意不要重提 CDC 造成重复快照）
+# 提交连续 DWS/ADS 与事件时间窗口；两者都读同一个 DWD upsert topic
 ~/flink-1.20.6/bin/sql-client.sh -f stream/dws_ads_daily_gmv.sql
+~/flink-1.20.6/bin/sql-client.sh -f stream/dws_daily_gmv_window.sql
 
-# 4) 看 ADS print 输出
-tail -f ~/flink-1.20.6/log/flink-data-taskexecutor-0-ubuntu-data.out
+# 5) 向 DWD topic 追加一条 0 元哨兵，推进事件时间 watermark（只发一次）
+~/sparkenv/bin/python stream/event_time_flush.py | docker exec -i kafka \
+  /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 \
+  --topic dwd_order_detail --property parse.key=true --property "key.separator=|"
+
+# 6) 看输出 / 验证
+docker exec -i mysql8 mysql -uroot -p123456 < stream/verify_window.sql
+~/sparkenv/bin/python scripts/realtime_quality_gate.py
 ```
 
 排障时先跑 `stream/cdc_test.sql`，确认 MySQL CDC 能连上再查 Kafka / join。
@@ -142,17 +166,20 @@ for id in $(~/flink-1.20.6/bin/flink list | grep -o '[0-9a-f]\{32\}'); do
 done
 ```
 
-重跑分层：先取消 DWD / DWS/ADS 作业，删 `dwd_order_detail` 与 `dws_daily_gmv` 两个 topic，再按上面顺序重提；
-upsert-kafka 会按主键覆盖，最终值不变，不删 topic 则 changelog 计数会叠加。
+重跑分层：先取消 DWD / DWS/ADS / 事件窗口作业，删 `dwd_order_detail`、`dws_daily_gmv` 两个 topic，
+再按上面顺序重提；upsert-kafka 会按主键覆盖，最终值不变，不删 topic 则 changelog 计数会叠加。
+事件窗口每次重跑要重新发一次 0 元哨兵（记在 DWD topic 里；不要重复发）。
 
 从头重跑（包含 CDC）：先取消全部作业，删除 `ods_orders_cdc`、`ods_order_items_cdc`、`dwd_order_detail`、
 `dws_daily_gmv` 四个 topic，清空 checkpoint 目录 `/home/data/flink-checkpoints`，重新建 topic，
-再按 CDC → DWD → DWS/ADS 的顺序提交。不要在旧 ODS topic 上直接重提 CDC，否则会追加第二份全量快照（坑 7）。
+再按 CDC → DWD → DWS/ADS + 事件窗口 → 哨兵的顺序提交。不要在旧 ODS topic 上直接重提 CDC，
+否则会追加第二份全量快照（坑 7）。DWD 的维表 lookup 依赖 `rt_dw.ods_*`，重跑前确保维表 CDC 已就绪。
 
 ## 对账与验证
 
-1. **DWD**：`dwd_order_detail` 有 **120,322** 行；`SUM(amount)` = **931,323,579.76**；90 个日期。
-   与离线 DWD 的 paid 明细行数 120,322 一致。
+1. **DWD**：`dwd_order_detail` 有 **120,322** 行（MySQL）；`SUM(amount)` = **931,323,579.76**；90 个日期。
+   与离线 DWD 的 paid 明细行数 120,322 一致；DWD 已带 `category`、`region_name`、`age_group`、`event_time`，
+   四列均无空值。DWD Kafka topic 另含 1 条 0 元哨兵，共 120,323 条。
 2. **DWS**：`dws_daily_gmv` 的 120,322 条 changelog 更新合并后是 90 个 `dt` 键，逐日 GMV 合计 931,323,579.76。
 3. **ADS**：print 输出的 changelog 形态是 `+I / -U / +U`；取每个 `dt` 最后一次 `+U/+I`，90 个日值求和
    = **931,323,579.76**。不要把中间更新行全部加总。
@@ -161,17 +188,19 @@ upsert-kafka 会按主键覆盖，最终值不变，不删 topic 则 changelog �
 5. **离线对账**：离线 DWD 重算 GMV = 931,323,579.76，与实时一分不差。
 6. **MySQL 落地**：`rt_dw.dwd_order_detail` 120,322 行、`SUM(amount)` = 931,323,579.76；
    `rt_dw.ads_daily_gmv` 90 行、合计 931,323,579.76；DWD 按日与 ADS 逐日差异 0。
-   Text2SQL 的实时数据源就直接读 `rt_dw.dwd_order_detail`（见 `ai/README.md`）。
+   Text2SQL 的实时数据源就直接读 `rt_dw.dwd_order_detail`，离线源用 `warehouse_v2`，两边统一 12 列（见 `ai/README.md`）。
 7. **事件时间窗口**：`rt_dw.dws_daily_gmv_window` 90 个 `dt`、合计 931,323,579.76；
    与 `ads_daily_gmv` 逐日差异 0；`window_start/window_end` 是每天 00:00:00 到次日
-   00:00:00（1 天滚动窗口）。回放 topic `dwd_order_event_replay` 共 120,323 条 =
-   120,322 条 DWD 明细 + 1 条推进 watermark 的 0 元哨兵。
-8. **BI 对账**：`docs/rt_dashboard.png` 读 `dw_ads.daily_gmv` 与 `rt_dw.ads_daily_gmv`，
+   00:00:00（1 天滚动窗口）。它读取 DWD topic 里的 `event_time`（不是 `order_date` 回放）；
+   末尾 2026-07-15 的 0 元哨兵只用于推进 watermark，窗口输出按 `dt < 2026-04-01` 过滤。
+8. **DWD 维表字段**：`category` / `region_name` / `age_group` 在 DWD 作业里通过 JDBC lookup join
+   读取 `rt_dw.ods_*`（CDC 同步的维表），120,322 行全部非空；AI 层不再临时 join 维表。
+9. **BI 对账**：`docs/rt_dashboard.png` 读 `dw_ads.daily_gmv` 与 `rt_dw.ads_daily_gmv`，
    校验 90 天对齐、两边总额 931,323,579.76、最大日差 2.79e-08 元（容差 0.01 元）、
    超阈值天数 0；另有 `docs/rt_dashboard.csv` 可审计。
-9. **实时维表 CDC**：`demo_db.ods_users` / `ods_products` / `ods_region` 经 Flink CDC 落到
-   `rt_dw` 同名表；行数 20,000 / 200 / 6，逐行逐列差异 0，CRC32 内容指纹两侧相同；
-   增量（update / insert / delete）验证通过并已还原。
+10. **实时维表 CDC**：`demo_db.ods_users` / `ods_products` / `ods_region` 经 Flink CDC 落到
+    `rt_dw` 同名表；行数 20,000 / 200 / 6，逐行逐列差异 0，CRC32 内容指纹两侧相同；
+    增量（update / insert / delete）验证通过并已还原。
 
 `verify.sql` 的行数与 GMV 预期：
 
@@ -181,34 +210,38 @@ items   200008
 paid_gmv 931323579.76
 ```
 
-## 事件时间窗口（watermark 回放）
+## 事件时间窗口（真实 event_time + watermark + TUMBLE）
 
-源表只有 `order_date`（日期），没有时分秒，直接拿 CDC 的乱序事件做 watermark 窗口会丢迟到数据。
-这里做的是**回放验证**：把 120,322 条 DWD 明细按 `order_date` 排序写入 replay topic，以
-`order_date` 作为事件时间做 1 天 TUMBLE，验证 watermark、窗口边界和结果正确性。
+`demo_db.ods_orders` 已增加 `event_time DATETIME(3)`（由 `backfill_event_time.py` 按
+`order_date + (order_id*7919 mod 86400) 秒` 回填；日内时间，同日汇总口径不变）。
+DWD 把它带进 `dwd_order_detail`，事件时间窗口作业直接读 DWD upsert topic，不再按日期排序回放：
+
+- `WATERMARK FOR ts AS ts - INTERVAL '95' DAY`：历史 90 天快照是 CDC 按主键顺序写入的，
+  事件时间到达顺序是乱的；95 天延迟保证 bootstrap 阶段没有“迟到数据”被丢弃。
+- `TUMBLE(..., INTERVAL '1' DAY)`：按事件时间切成 90 个日窗口，结果写 `rt_dw.dws_daily_gmv_window`。
+- 末尾追加一条 **2026-07-15 的 0 元哨兵**（`stream/event_time_flush.py`），使 watermark 越过
+  2026-04-01，关闭 3 月 31 日窗口；哨兵本身落在 7 月 15 日窗口，被 `dt < 2026-04-01` 过滤。
+- 主 DWS 连续聚合也过滤 `order_id > 0`，所以哨兵不会进入 `ads_daily_gmv`。
 
 ```bash
-# 1) 建窗口结果表
-docker exec -i mysql8 mysql -uroot -p123456 < stream/rt_window_ddl.sql
-
-# 2) 生成按日期排序的回放文件（120,322 条 + 1 条 0 元哨兵）
-~/sparkenv/bin/python stream/window_replay.py --out /tmp/dwd_window_replay.jsonl
-
-# 3) 建 topic 并只生产一次（不要重复生产，否则窗口 GMV 会翻倍）
-docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
-  --create --if-not-exists --topic dwd_order_event_replay --partitions 1 --replication-factor 1
-docker exec -i kafka /opt/kafka/bin/kafka-console-producer.sh \
-  --bootstrap-server localhost:9092 --topic dwd_order_event_replay < /tmp/dwd_window_replay.jsonl
-
-# 4) 提交窗口作业
+# DWD 全部写完（offset 120,322）后，启动事件窗口作业
 ~/flink-1.20.6/bin/sql-client.sh -f stream/dws_daily_gmv_window.sql
 
-# 5) 验证（应 90 天、931,323,579.76、与 ads_daily_gmv 差异 0）
+# 向 DWD topic 发一次哨兵（key|value 格式）
+~/sparkenv/bin/python stream/event_time_flush.py | docker exec -i kafka \
+  /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 \
+  --topic dwd_order_detail --property parse.key=true --property "key.separator=|"
+
+# 验证（应 90 天、931,323,579.76、与 ads_daily_gmv 差异 0）
 docker exec -i mysql8 mysql -uroot -p123456 < stream/verify_window.sql
 ```
 
-窗口边界在 `window_start` / `window_end`：`2026-01-01 00:00:00` 到 `2026-01-02 00:00:00`。
-`2026-04-01` 的 0 元哨兵只负责把 3 月 31 日的窗口推关闭，窗口输出后过滤掉 4 月 1 日窗口。
+当前实测：`dws_daily_gmv_window` 90 个 `dt`、合计 **931,323,579.76**；与 `ads_daily_gmv`
+逐日差异 0；`window_start/window_end` 为每天 00:00:00 到次日 00:00:00。
+
+> 边界：`event_time` 是历史快照上补的确定性日内时间，不是线上埋点；95 天 watermark 是为
+> 历史 bootstrap 的乱序做的容忍。真实线上增量流应把 watermark 调小到分钟级，并接入业务
+> 事件时间与迟到/乱序处理。DWD topic 每次 bootstrap 只允许追加一次哨兵，重跑前删 topic。
 
 ## 实时维表 CDC
 
@@ -228,7 +261,8 @@ docker exec -i mysql8 mysql --default-character-set=utf8mb4 -uroot -p123456 \
 先校验离线 parquet 行数/主键再灌数，使用逐表事务 `DELETE + INSERT`（会产生行级 binlog），
 可重复运行。`dim_cdc.sql` 里三个 source 使用固定 `server-id` 7101/7102/7103，重提之前必须
 先取消旧作业（否则 server id 会占用）。维表的 `price` 用 `DECIMAL(10,2)`；离线是 DOUBLE，
-但 200/200 行转换无误差；`ai/db.py` 的实时视图已改为从 `rt_dw.ods_*` 读取。
+但 200/200 行转换无误差；DWD 作业用 JDBC lookup join 读 `rt_dw.ods_*` 补齐 DWD 维表字段；
+`ai/db.py` 的实时 DWD 视图直接读 `rt_dw.dwd_order_detail`（不再临时 join 维表）。
 
 ## 实时 BI 看板
 
@@ -264,23 +298,27 @@ docker exec -i mysql8 mysql --default-character-set=utf8mb4 -uroot -p123456 \
 |---|---|---|---|
 | 1 | CDC 启动报 `SHOW MASTER STATUS` 语法错 | MySQL 8.4 移除了该语句（改为 `SHOW BINARY LOG STATUS`），当时 CDC 连接器还在发旧命令 | 降级到 MySQL 8.0 |
 | 2 | `Public Key Retrieval is not allowed` | MySQL 8 默认 `caching_sha2_password`，连接器拉不到 RSA 公钥 | 建 `cdc@'%'` 并改成 `mysql_native_password` |
-| 3 | timezone offset 校验失败 | MySQL 是 UTC，Flink 默认 Asia/Shanghai | CDC source 里加 `server-time-zone='UTC'` |
+| 3 | timezone offset 校验失败；event_time 写入 MySQL 少 8 小时 | MySQL 是 UTC，Flink 默认 Asia/Shanghai；JDBC sink 用 `serverTimezone=UTC` 会把本地 TIMESTAMP 转 UTC | CDC source 加 `server-time-zone='UTC'`；DWD 作业加 `table.local-time-zone='Asia/Shanghai'`，MySQL sink 用 `serverTimezone=Asia/Shanghai` |
 | 4 | 第二个作业一直 RESTARTING | 只有 1 个 slot | `config.yaml` 的 `numberOfTaskSlots` 改成 4，重启集群 |
 | 5 | `ClassNotFoundException: KafkaSink` | jar 加了但没重启 / 旧 TaskManager 残留 | stop-cluster，清残留进程，再 start-cluster |
 | 6 | join 报 state 超限（13.5MB > 5MB） | 默认 checkpoint 存在 JobManager 内存里 | `execution.checkpointing.storage = 'filesystem'` |
 | 7 | 总 GMV 偏大 24 倍 | 取消重提 → 重新做全量快照 → topic 多份数据 | 删 topic，只重提一次 CDC，等快照完成后再跑 join |
 | 8 | `flink cancel` 报 cannot parse JobID | 手打的 ID 少了位（31 vs 32） | 用 `grep -o '[0-9a-f]\{32\}'` 自动抓 |
 | 9 | 分层时 upsert-kafka 源配 `scan.startup.mode` 报 Unsupported options | upsert-kafka 源固定从最早 offset 消费，不支持该配置 | 删掉该配置；重置时删 topic / 清 checkpoint |
-| 10 | 事件时间窗口最后一天不输出 | 源数据最大事件时间到 03-31，watermark 不会超过最后窗口的结束时间 | 回放末尾追加 04-01 的 0 元哨兵推进 watermark；SQL 过滤掉 4 月 1 日窗口 |
+| 10 | 事件时间窗口最后一天不输出 | 源数据最大事件时间到 03-31，watermark 不会超过最后窗口的结束时间 | 向 DWD topic 追加 2026-07-15 的 0 元哨兵推进 watermark；SQL 按 dt < 2026-04-01 过滤哨兵窗口 |
 | 11 | 手工 UPDATE 维表中文出现乱码 | docker 内 mysql 客户端默认连接字符集不是 utf8mb4，中文被按 latin1 写入，CDC 如实同步了乱码 | 运维 SQL 加 `--default-character-set=utf8mb4`；`load_dims.py` 和 JDBC sink 本身是 UTF-8 |
 
 ## 当前边界 / 下一步
 
-- 当前 **DWD / DWS 已落 Kafka**，**DWD / ADS 已落 MySQL**（`rt_dw`），ADS 同时保留 print 便于对账。
-- 主 `dws_ads_daily_gmv.sql` 的按日 `GROUP BY` 仍是**连续聚合**（适合快照回放）；另加了
-  **事件时间窗口**作业 `dws_daily_gmv_window.sql`，用排序回放 + watermark 验证 TUMBLE，
-  结果与连续聚合逐日一致。生产要接真实业务事件时间和迟到/乱序处理，当前源表只有日期。
+- 当前 **DWD / DWS 已落 Kafka**，**DWD / ADS / 事件窗口 / 维表已落 MySQL**（`rt_dw`），ADS 同时保留 print 便于对账。
+- 主 `dws_ads_daily_gmv.sql` 的按日 `GROUP BY` 仍是**连续聚合**；另有
+  **事件时间窗口** `dws_daily_gmv_window.sql`，读 DWD 的 `event_time`，用 watermark + 1 天 TUMBLE，
+  结果与连续聚合逐日一致。`event_time` 是历史快照上补的确定性日内时间，不是线上埋点；
+  95 天 watermark 是为快照乱序做的 bootstrap 容忍，真实线上增量流应改为分钟级。
 - 实时维表 CDC 已落地到 `rt_dw`（`dim_cdc.sql` 一个作业三路）；离线源维表由
-  `load_dims.py` 初始化，增删改靠 Flink CDC 持续同步。
-- 实时 vs 离线的 BI 对账看板已生成；下一步可做交互式看板、真实事件时间接入、把维表 CDC
-  接入 DWD 实时 join（当前 Text2SQL 使用 `rt_dw` 维表，DWD 作业本身未直接消费维表流）。
+  `load_dims.py` 初始化，增删改靠 Flink CDC 持续同步。DWD 作业通过 JDBC lookup join 读取
+  `rt_dw.ods_*`，直接补齐 `category / region_name / age_group`；AI 层不再临时 join。
+  严格说这是 lookup join，不是把维表流直接 temporal join 进 DWD；若要做纯流式维表 join，
+  还需要给维表流加时间语义和版本化表。
+- 实时 vs 离线的 BI 对账看板已生成；下一步可做交互式看板、真实业务事件时间接入、
+  以及把 lookup join 升级为维表流 temporal join。

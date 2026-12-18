@@ -1,21 +1,27 @@
 """FastAPI 服务：把自然语言取数包成 /ask 接口。
 
-鉴权与限流（环境变量）：
-    TEXT2SQL_API_KEY       服务端 API Key，请求头 X-API-Key 必须与之一致；
-                           未配置时 /ask 返回 503，缺失或错误返回 401。
+鉴权、限流、审计（环境变量）：
+    TEXT2SQL_API_KEYS      多 Key：`key1:label1,key2:label2` 或 JSON（见 api_keys.py）；
+                           每个 Key 独立限流，审计只记 label。
+    TEXT2SQL_API_KEY       兼容旧单 Key（label=default），可与多 Key 同时生效。
+                           两者都未配置时 /ask 返回 503；缺失/错误 Key 返回 401。
     RATE_LIMIT_PER_MINUTE  每个 API Key 每 60 秒最多请求次数，默认 30；
                            超限返回 429，并带 Retry-After（秒）。
-    GET /health 公开，不鉴权也不限流。
+    AUDIT_LOG_PATH         /ask 审计 JSONL 路径，默认 ai/logs/ask_audit.jsonl；
+                           响应头 X-Request-ID 可与审计记录对照。
+    GET /health 公开，不鉴权、不限流、不写审计。
 
-启动：
+启动（本地 HTTP）：
     cd ai
     source ~/.text2sql_env
     export TEXT2SQL_API_KEY=your-secret
     uvicorn app:app --host 0.0.0.0 --port 8000
+
+可选本地 HTTPS（自签证书仅用于本地/内网验证）：
+    bash run_https.sh        # 等价于 uvicorn --ssl-keyfile ... --ssl-certfile ...
 """
 import math
 import os
-import secrets
 import threading
 import time
 from typing import Literal
@@ -23,9 +29,12 @@ from typing import Literal
 from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
+import api_keys
 import service
+from audit import AuditMiddleware
 
-app = FastAPI(title="Text2SQL 取数服务", version="1.0.0")
+app = FastAPI(title="Text2SQL 取数服务", version="1.1.0")
+app.add_middleware(AuditMiddleware)
 
 DEFAULT_RATE_LIMIT_PER_MINUTE = 30
 RATE_LIMIT_WINDOW_SECONDS = 60
@@ -36,11 +45,6 @@ class AskRequest(BaseModel):
     source: Literal["auto", "offline", "realtime", "compare"] = Field(
         "auto", description="auto / offline / realtime / compare"
     )
-
-
-def _configured_api_key():
-    """服务端配置的 API Key；未设置或只有空白时视为未配置。"""
-    return os.getenv("TEXT2SQL_API_KEY", "").strip() or None
 
 
 def _rate_limit_per_minute():
@@ -96,18 +100,25 @@ limiter = RateLimiter()
 
 
 def _authenticate(request: Request) -> str:
-    """校验 X-API-Key；服务端未配置 key → 503，缺失/错误 → 401。"""
-    expected = _configured_api_key()
-    if not expected:
+    """校验 X-API-Key；返回实际 Key（只用于限流计数，绝不写日志）。
+
+    服务端 Key 配置非法或未配置 → 503；请求缺失/错误 Key → 401。
+    """
+    config = api_keys.load_api_keys()
+    provided = request.headers.get("X-API-Key", "")
+    label, _ = config.resolve(provided)
+
+    if config.error:
         raise HTTPException(
             status_code=503,
-            detail="服务端未配置 TEXT2SQL_API_KEY，/ask 暂不可用；请配置该环境变量后重启服务",
+            detail="服务端 API Key 配置有误（TEXT2SQL_API_KEYS 格式非法），/ask 暂不可用；请检查配置后重启服务",
         )
-    provided = request.headers.get("X-API-Key", "")
-    # 用 bytes 比较：既保持恒定时间，也避免非 ASCII 字符触发 compare_digest 的 TypeError
-    if not provided or not secrets.compare_digest(
-        provided.encode("utf-8"), expected.encode("utf-8")
-    ):
+    if not config.keys:
+        raise HTTPException(
+            status_code=503,
+            detail="服务端未配置 TEXT2SQL_API_KEY / TEXT2SQL_API_KEYS，/ask 暂不可用；请配置该环境变量后重启服务",
+        )
+    if label is None:
         raise HTTPException(status_code=401, detail="缺少或错误的 X-API-Key 请求头")
     return provided
 
