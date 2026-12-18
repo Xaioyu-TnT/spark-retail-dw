@@ -4,6 +4,7 @@ import pathlib
 
 import pytest
 
+from check import check as check_result
 from db import TABLES, connect
 from router import detect_source
 from runner import check_sql
@@ -101,6 +102,20 @@ def test_sql_guard_unit():
     assert "动态 SQL" in check_sql("SELECT * FROM query('SELECT 1')")
     assert "动态 SQL" in check_sql('SELECT * FROM "query"(\'SELECT 1\')')
     assert check_sql("SELECT DATE_TRUNC('day', CURRENT_DATE)") is None
+
+    # 5 条结果断言里的「唯一性」要真的生效：同一个分组键出现两次应报问题
+    dup = check_result(
+        "SELECT category, SUM(amount) AS gmv FROM dwd_order_detail GROUP BY category",
+        ["category", "gmv"],
+        [("电脑", 500000000.0), ("电脑", 431323579.76)],
+    )
+    assert any("唯一性" in x for x in dup)
+    clean = check_result(
+        "SELECT order_date, SUM(amount) AS gmv FROM dwd_order_detail GROUP BY order_date",
+        ["order_date", "gmv"],
+        [("2026-01-01", 931323579.76)],
+    )
+    assert clean == []
 
 
 def test_schema_parity():

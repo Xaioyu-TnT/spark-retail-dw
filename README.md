@@ -19,7 +19,7 @@
 | 增量处理 | `partitionOverwriteMode=dynamic`，只覆盖当天分区 | 单日 **7.5 秒** vs 全量 19.3 秒 |
 | 数据倾斜 | 构造 90% 热点 → 定位 → 加盐两阶段聚合 | 最大分区占比 **91.2% → 37.0%** |
 | 真实规模数据 | 54.8 万行零售交易，含取消单/负数量/空客户号 | 清洗后 52.96 万行，产出 RFM |
-| 调度 | cron 每日 02:00 + 日志轮转 | 单次执行 8.2 秒，返回码 0 |
+| 调度 | DolphinScheduler 每日 02:00（增量 ETL → 质量校验） | 实例 SUCCESS，24 秒；失败退出码 1 阻断下游 |
 | 可视化 | ADS 同步 MySQL → matplotlib 六宫格 | 6 张图，PNG 直出 |
 | 实时链路 | MySQL CDC → Kafka → Flink 分层（DWD 明细 / DWS 按日 / ADS）；DWD/ADS 落 MySQL | 90 天 GMV **931,323,579.76**，与离线一致 |
 | 实时维表 CDC | `demo_db` 用户/商品/地区 → Flink CDC → `rt_dw` 维表 | 20,000 / 200 / 6 行；增删改验证通过 |
@@ -31,7 +31,7 @@
 ## 2. 架构
 
 ```
-数据源 CSV ──► ODS（原样入湖，不分区，单文件全量）
+数据源 CSV ──► ODS（原样入湖；事实表按 order_date 分 90 个日分区，维表不分区）
                  │ 5 表 join（事实 + 维度）
                  ▼
              DWD（明细宽表：按 order_date 分 90 个日分区）
@@ -127,7 +127,7 @@ python jobs/dashboard.py
 │  ├─ prep_bi.py         ADS → MySQL
 │  └─ dashboard.py       看板出图
 ├─ scripts/
-│  ├─ run_daily.sh       每日调度脚本（cron 调用）
+│  ├─ run_daily.sh       旧 cron 调度入口（现由 DolphinScheduler 接管）
 │  └─ realtime_quality_gate.py  实时链路自动质量门（29 项）
 ├─ stream/               实时链路：MySQL CDC → Kafka → Flink（见 stream/README.md）
 ├─ ai/                   自然语言取数层（Text2SQL，见 ai/README.md）
@@ -140,8 +140,9 @@ python jobs/dashboard.py
 **为什么分四层**：ODS 只做留存不改数据；DWD 统一清洗与打平，只保留支付成功订单；
 DWS 预聚合避免重复扫描明细；ADS 面向业务口径，出问题能逐层回溯。
 
-**金额为什么用 decimal**：Spark 的 `double` 在展示时输出 `1.028E7` 科学计数法，
-且浮点累加有精度误差，报表层统一 `decimal(12,2)`。
+**金额为什么用 decimal**：Spark 的 `double` 在展示时输出 `1.028E7` 科学计数法，且浮点累加有精度误差。
+本项目 DWD 的 `amount` 计算后存 `DECIMAL(12,2)`，DWS / ADS 的汇总金额存 `DECIMAL(22,2)`；
+ODS 的 `unit_price` 保持 `DOUBLE`。
 
 **增量怎么保证不重复写**：开启动态分区覆盖后，`write.mode("overwrite")` 只替换
 本次写到的分区；验证方式是比对分区目录时间戳与总行数（90 个分区不变、12 万行不变）。
@@ -260,7 +261,8 @@ check_quality（SSH 回宿主机，5 条断言，9s）
 ## 10. 已知限制
 
 - 模拟业务数据为均匀随机分布，品类占比接近 18%；真实零售数据（`etl_real.py`）才体现长尾。
-- 运行在 local 模式，未验证 YARN/K8s 提交；多任务依赖调度未接入（可用 DolphinScheduler 替换 cron）。
+- 运行在 local 模式，未验证 YARN/K8s 提交；已用 DolphinScheduler 编排「增量 ETL → 质量校验」，
+  但还没有做生产级高可用、告警和重试演练。
 - 实时链路 DWD / DWS 已落 Kafka，DWD / ADS / 维表 / 窗口结果已落 MySQL；ADS 保留 print。
   主 DWS 仍是按日连续聚合；事件时间窗口已用排序回放 + watermark 验证，生产还需真实事件时间、
   乱序与迟到处理。维表源由 `load_dims.py` 从离线 parquet 初始化，增删改由 Flink CDC 同步。

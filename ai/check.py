@@ -13,6 +13,15 @@ TOTAL_GMV = 931323579.76          # 全量 90 天 GMV，量级基准
 DATE_MIN, DATE_MAX = "2026-01-01", "2026-03-31"
 ALLOW_MAX = "2026-04-01"   # 容忍 order_date < DATE '2026-04-01' 这种开区间上界
 
+# 这些列名像“度量值”，不应当作分组键；其余列参与分组键唯一性检查。
+_METRIC_TOKENS = ("gmv", "amount", "sum", "count", "cnt", "qty", "quantity",
+                  "ratio", "pct", "avg", "total", "uv")
+
+
+def _group_key_indices(cols):
+    return [i for i, c in enumerate(cols)
+            if not any(tok in str(c).lower() for tok in _METRIC_TOKENS)]
+
 
 def check(sql, cols, rows):
     """返回问题列表。空列表表示全部通过。"""
@@ -21,6 +30,14 @@ def check(sql, cols, rows):
     # 完整性
     if not rows:
         issues.append("完整性：结果为空，检查时间范围或过滤条件")
+
+    # 唯一性：分组结果里，同一组只能出现一行（度量列不计入分组键）
+    if rows:
+        key_idx = _group_key_indices(cols)
+        if key_idx:
+            keys = [tuple(row[i] for i in key_idx) for row in rows]
+            if len(keys) != len(set(keys)):
+                issues.append("唯一性：结果中存在重复的分组键")
 
     # 有效性：NULL / 负数
     if any(v is None for r in rows for v in r):
