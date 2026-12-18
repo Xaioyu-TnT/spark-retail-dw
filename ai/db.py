@@ -114,7 +114,7 @@ def _connect_realtime(con):
         SELECT item_id, order_id, product_id, quantity, unit_price
         FROM src.ods_order_items
     """)
-    # DWD 已在 Flink 作业里通过 lookup join 补齐维表字段（category/region_name/age_group），
+    # DWD 已在 Flink 作业里通过 Kafka 维表流 regular join 补齐字段（category/region_name/age_group），
     # 实时视图直接对齐离线 warehouse_v2.dwd_order_detail 的 12 列，不再在 AI 层重复 join。
     con.execute("""
         CREATE OR REPLACE VIEW dwd_order_detail AS

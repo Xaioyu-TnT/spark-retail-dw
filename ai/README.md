@@ -5,7 +5,7 @@
 支持两个**表名/字段名完全一致**的数据源：
 
 - **offline**：`warehouse_v2` 的 6 张 parquet 表（ODS 事实表按日分区；DWD 含维表字段与 `age_group`）
-- **realtime**：`demo_db` 的 ODS 订单/明细 + `rt_dw.dwd_order_detail`（Flink 实时落库，已通过 lookup join 补齐维表字段）+ `rt_dw` 的 CDC 维表
+- **realtime**：`demo_db` 的 ODS 订单/明细 + `rt_dw.dwd_order_detail`（Flink 实时落库，DWD 直接消费 Kafka 维表流补齐维表字段）+ `rt_dw` 的 CDC 维表
 
 因此同一条 SQL 可以直接在两边执行；`compare` 模式只让 LLM 生成一次 SQL，然后分别跑离线/实时并比对结果。
 
@@ -36,7 +36,7 @@ LLM 最容易犯的错不是语法错，是**给一个看起来正常的错答�
 | `ods_orders` | parquet（按日分区） | MySQL `demo_db.ods_orders` |
 | `ods_order_items` | parquet（按日分区） | MySQL `demo_db.ods_order_items` |
 | `ods_users` / `ods_products` / `ods_region` | parquet | MySQL `demo_db.ods_*` → Flink CDC → `rt_dw.ods_*`（实时维表） |
-| `dwd_order_detail` | parquet（12 列，含维表字段 `category` / `region_name` / `age_group`） | `rt_dw.dwd_order_detail`（Flink 实时 sink，lookup join 补齐维表字段；AI 层不再重复 join） |
+| `dwd_order_detail` | parquet（12 列，含维表字段 `category` / `region_name` / `age_group`） | `rt_dw.dwd_order_detail`（Flink 实时 sink，DWD 流式维表 regular join 补齐字段；AI 层不再重复 join） |
 
 离线侧用显式列投影固定对外 schema：`warehouse_v2` 的 `ods_order_items` 多出 `order_date`、DWD 多出 `event_time`，视图里都隐去，与实时 DWD 对齐为统一 12 列：`order_id, item_id, user_id, product_id, category, region_name, order_status, quantity, unit_price, amount, age_group, order_date`。
 
@@ -226,7 +226,7 @@ pytest --html=report.html --self-contained-html
 
 - **只在 6 张表 + 已知口径内可靠**，超出范围会生成错误 SQL
 - **不识别口径陷阱**：问「2 月到 3 月哪些品类增长」，它会答"全部增长"——但 3 月比 2 月多 3 天，这是日历效应，不是业务增长
-- **实时维表由 CDC 同步**：`demo_db.ods_*` → Flink CDC → `rt_dw.ods_*`；但 `demo_db` 的维表初始数据仍由 `load_dims.py` 从离线 parquet 灌入，不是在线业务系统
+- **实时维表由 CDC 同步**：`demo_db.ods_*` → Flink CDC → `rt_dw.ods_*` + Kafka `dim_*_cdc`；DWD 直接消费 Kafka 维表流（regular join，非 temporal；维表变更会重发对应 DWD 行）；`demo_db` 的维表初始数据仍由 `load_dims.py` 从离线 parquet 灌入，不是在线业务系统；该路径需要 TaskManager 4GB（默认 1728m 会 OOM）
 - **实时源当前是快照**（2026-01-01~03-31）：主 DWS 按日连续聚合；事件时间窗口直接读 DWD 的 `event_time`（由 `backfill_event_time.py` 在 `order_date` 上补齐确定性日内时间），历史快照乱序用 95 天 watermark bootstrap + 0 元哨兵收卷；这不是线上埋点，生产需真实业务事件时间与分钟级 watermark（见 `stream/README.md`）
 - **测试里的 LLM 被 mock**：保证确定性；真实模型评测用 `compare.py`，结果受模型波动影响
 - **FastAPI 的鉴权/限流/审计是单进程本地实现**：多 Key 来自环境变量（无在线轮换/吊销接口）；限流按进程计数（多 worker 各自计数，重启清零）；审计为本地 JSONL 追加（多 worker/多实例下可能交错，生产应接集中日志采集）；`question` 原文会写入审计，需按数据合规要求控制访问与保留期；默认 HTTP，`run_https.sh` 自签证书仅适合本地/内网验证，生产需正式证书 + 反向代理；`SELECT` 防护是静态规则 + DuckDB 查询阶段关闭外部访问，不是完整 SQL 解析器，生产仍要只读账号与网络隔离

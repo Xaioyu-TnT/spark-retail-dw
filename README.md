@@ -24,7 +24,7 @@
 | 可视化 | ADS 同步 MySQL → matplotlib 六宫格 | 6 张图，PNG 直出 |
 | 实时链路 | MySQL CDC → Kafka → Flink 分层（DWD 明细 / DWS 按日 / ADS）；DWD/ADS 落 MySQL | 90 天 GMV **931,323,579.76**，与离线一致 |
 | 实时维表 CDC | `demo_db` 用户/商品/地区 → Flink CDC → `rt_dw` 维表 | 20,000 / 200 / 6 行；增删改验证通过 |
-| DWD 维表关联 | DWD 作业内 JDBC lookup join 读 `rt_dw.ods_*`，直接补齐 category / region_name / age_group | 120,322 行维表字段全非空；AI 层不再 join |
+| DWD 维表关联 | DWD 直接消费 Kafka 维表流 `dim_*_cdc`（regular stream join；非 temporal）补齐 category / region_name / age_group | 120,322 行维表字段全非空；AI 层不再 join |
 | 事件时间窗口 | 源表补齐 `event_time`（日内时间）→ DWD → watermark + 1 天 TUMBLE | 90 天；931,323,579.76；与 DWS 逐日差异 0 |
 | 实时 BI | 实时 vs 离线日 GMV 对账看板 | 90 天；最大日差 2.79e-08 元；0 天超阈值 |
 | 交互式 BI | Streamlit + Plotly 读离线 `dw_ads` 与实时 `rt_dw`；趋势/差值/品类/年龄/日期筛选/健康校验/降级 | 5/5 对账 PASS；[截图](docs/interactive_bi.png)、[验证记录](docs/interactive_bi.md)、[说明](stream/BI_README.md) |
@@ -56,7 +56,7 @@ MySQL 8.0（demo_db：ods_orders 100,000 含 event_time / ods_order_items 200,00
       │ Flink CDC 3.4.0（读 binlog）
       ▼
 Kafka ODS（ods_orders_cdc / ods_order_items_cdc）
-      │ DWD：双流 join、过滤 paid、JDBC lookup rt_dw 维表、带 event_time
+      │ DWD：双流 join、过滤 paid、消费 Kafka 维表流（regular join）、带 event_time
       │      → dwd_order_detail（120,322 行；含 category/region_name/age_group/event_time）
       ▼
 Kafka DWD（dwd_order_detail，upsert-kafka）
@@ -230,14 +230,14 @@ check_quality（SSH 回宿主机，5 条断言，9s）
 ## 8. 实时链路（MySQL CDC → Kafka → Flink 分层）
 
 在离线数仓之外补的实时链路：MySQL 8.0 的 `ods_orders` / `ods_order_items` 经 Flink CDC
-读 binlog 写入 Kafka ODS；Flink SQL 再做 DWD（明细 + JDBC lookup 维表 + event_time）→
+读 binlog 写入 Kafka ODS；Flink SQL 再做 DWD（明细 + 消费 Kafka 维表流 + event_time）→
 DWS（按日）→ ADS。DWD 与 ADS 同时经 JDBC sink 落到 MySQL `rt_dw`。
 
 | 层 | 结果 |
 |---|---|
 | ODS | `ods_orders_cdc` 100,000 / `ods_order_items_cdc` 200,008 |
 | DWD | Kafka + MySQL 各 120,322 行；`SUM(amount)` = 931,323,579.76；含 event_time 与维表字段 |
-| DWD 维表字段 | category / region_name / age_group 全部非空（DWD 作业内 lookup `rt_dw.ods_*`） |
+| DWD 维表字段 | category / region_name / age_group 全部非空（DWD 直接消费 Kafka 维表流 `dim_*_cdc`；regular join，非 temporal） |
 | DWS | Kafka 90 个 `dt`，逐日 GMV 合计 931,323,579.76（过滤 0 元哨兵） |
 | ADS | print + MySQL `rt_dw.ads_daily_gmv` 90 行；与 DWD 逐日差异 0 |
 | 事件时间窗口 | 读 DWD 的 `event_time`，95 天 watermark bootstrap + 1 天 TUMBLE：90 个日窗口，合计 931,323,579.76 |
@@ -283,8 +283,11 @@ DWS（按日）→ ADS。DWD 与 ADS 同时经 JDBC sink 落到 MySQL `rt_dw`。
 - 实时链路 DWD / DWS 已落 Kafka，DWD / ADS / 维表 / 窗口结果已落 MySQL；ADS 保留 print。
   主 DWS 仍是按日连续聚合；事件时间窗口读源表补充的 `event_time`，历史快照乱序用 95 天
   watermark bootstrap + 0 元哨兵收卷，**不是接入了真实线上埋点**；生产要换成真实业务事件时间、
-  分钟级 watermark 与迟到/乱序处理。DWD 通过 JDBC lookup join 读取 CDC 同步后的 `rt_dw` 维表，
-  严格说不是把维表流 temporal join 进 DWD；维表源由 `load_dims.py` 从离线 parquet 初始化。
+  分钟级 watermark 与迟到/乱序处理。DWD 直接消费 `dim_cdc.sql` 双写到 Kafka 的维表流
+  `dim_users_cdc / dim_products_cdc / dim_region_cdc`，用 **regular stream join** 补齐维表字段；
+  严格说不是 temporal join：维表变更会让 DWD 重新输出对应行（upsert 覆盖），也不是历史版本对齐。
+  该路径需要把 VM 的 TaskManager 内存从默认 1728m 提到 **4096m**（1728m 时实测 OOM）；维表源由
+  `load_dims.py` 从离线 parquet 初始化。
 - Text2SQL 测试里的 LLM 被 mock 以保证确定性；FastAPI 已支持多 Key（环境变量配置）、
   按 Key 进程内限流、JSONL 审计和可选自签 HTTPS，但仍没有在线轮换/吊销、集中限流、审计轮转、
   TLS 正式证书和分布式限流。SQL 防护是静态规则 + DuckDB 查询阶段关闭外部访问，不是完整

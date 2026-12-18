@@ -1,7 +1,7 @@
 # 实时链路（MySQL CDC → Kafka → Flink 分层 DWD / DWS / ADS）
 
 在离线数仓之上补的一条实时链路：MySQL 8.0 的 `ods_orders` / `ods_order_items` 经 Flink CDC
-读 binlog 写入 Kafka ODS；Flink SQL 再做 **DWD（双流 join + 维表 lookup + event_time）→
+读 binlog 写入 Kafka ODS；Flink SQL 再做 **DWD（双流 join + 消费 Kafka 维表流 + event_time）→
 DWS（按日连续聚合）→ ADS**；另有一条 **事件时间 TUMBLE 窗口** 从 DWD 的 `event_time` 出发计算 1 天窗口。
 
 **实测结果**：DWD 120,322 行（含 category / region_name / age_group / event_time）；
@@ -18,8 +18,8 @@ DWS / ADS 最终 90 天 GMV 合计 **931,323,579.76**；事件时间窗口同样
 | DWS | Kafka `dws_daily_gmv`（upsert-kafka，PK `dt`） | 最终 90 个 `dt`；逐日 GMV 合计 **931,323,579.76** |
 | ADS | print + `rt_dw.ads_daily_gmv`（JDBC sink） | 最终 90 个日值；合计 **931,323,579.76**；与 DWD 逐日差异 0 |
 | 事件时间窗口 | `rt_dw.dws_daily_gmv_window`（JDBC sink） | 读 DWD 的 `event_time`，1 天 TUMBLE；90 个窗口；合计 **931,323,579.76**；与 DWS 逐日差异 0 |
-| 实时维表 CDC | `demo_db.ods_users/products/region` → Flink CDC → `rt_dw.ods_*` | 20,000 / 200 / 6 行；源/目标逐列一致；增删改验证通过 |
-| DWD 维表关联 | Flink DWD 内 JDBC lookup join 读取 `rt_dw.ods_*` | 120,322 行 category / region_name / age_group 均非空；AI 层不再临时 join |
+| 实时维表 CDC | `demo_db.ods_users/products/region` → Flink CDC → `rt_dw.ods_*` + Kafka `dim_*_cdc` | 20,000 / 200 / 6 行；源/目标逐列一致；增删改验证通过 |
+| DWD 维表关联 | DWD 直接消费 Kafka 维表流 `dim_users_cdc / dim_products_cdc / dim_region_cdc`（regular join，非 temporal） | 120,322 行 category / region_name / age_group 均非空；AI 层不再临时 join |
 | 源库复核 | MySQL `verify.sql` | 90 天日 GMV 与 DWS 逐日一致；最大浮点差 2.8e-08 |
 | BI 对账图 | `docs/rt_dashboard.png` | 90 天逐日对齐；最大日差 2.79e-08 元；0 天超阈值 |
 
@@ -33,8 +33,8 @@ MySQL 8.0（demo_db：ods_orders 100,000 / ods_order_items 200,008；ods_orders 
       ▼
 Kafka ODS：ods_orders_cdc / ods_order_items_cdc
       │  stream/dwd_order_detail.sql：双流 join、WHERE paid、amount = quantity * unit_price
-      │  维表 lookup：JDBC join rt_dw.ods_users / ods_products / ods_region
-      │  （维表数据由 dim_cdc.sql 从 demo_db 实时 CDC 同步；DWD 直接补齐 category/region/age_group）
+      │  维表：直接消费 Kafka dim_users_cdc / dim_products_cdc / dim_region_cdc（regular join）
+      │  （dim_cdc.sql 从 demo_db CDC 双写 MySQL rt_dw + Kafka 维表 topic；DWD 补齐 category/region/age_group）
       ▼
 Kafka DWD：dwd_order_detail（120,322 行；upsert-kafka，PK order_id,item_id；含 event_time）
       ├──► MySQL DWD：rt_dw.dwd_order_detail（JDBC sink，120,322 行）
@@ -47,11 +47,11 @@ Kafka DWD：dwd_order_detail（120,322 行；upsert-kafka，PK order_id,item_id�
 
 维表支线：
 MySQL demo_db.ods_users / ods_products / ods_region
-      │  Flink CDC（3 路 source → 3 路 JDBC sink，一个作业）
-      ▼
-rt_dw.ods_users / ods_products / ods_region
-      ├──► DWD lookup join（直接补齐 DWD 维表字段）
-      └──► Text2SQL 的实时维表视图
+      │  Flink CDC（3 路 source → 3 路 JDBC sink + 3 路 Kafka upsert sink，一个作业）
+      ├──► rt_dw.ods_users / ods_products / ods_region（Text2SQL 实时维表视图 / 维表复核）
+      └──► Kafka dim_users_cdc / dim_products_cdc / dim_region_cdc
+                │
+                └──► DWD 流式维表 join（regular join；非 temporal）直接补齐 DWD 维表字段
 
 事件时间窗口：
 DWD upsert topic（event_time 已写入；历史快照按主键顺序到达，事件时间顺序是乱的）
@@ -67,7 +67,7 @@ rt_dw.dws_daily_gmv_window（90 天；与连续聚合逐日差异 0）
 |---|---|
 | `cdc_kafka.sql` | MySQL `ods_orders` → Kafka `ods_orders_cdc`（ODS） |
 | `cdc_order_items.sql` | MySQL `ods_order_items` → Kafka `ods_order_items_cdc`（ODS） |
-| `dwd_order_detail.sql` | Kafka ODS 双流 join、过滤 paid、lookup rt_dw 维表、带 event_time → Kafka DWD + MySQL DWD |
+| `dwd_order_detail.sql` | Kafka ODS 双流 join、过滤 paid、消费 Kafka 维表流（regular join）、带 event_time → Kafka DWD + MySQL DWD |
 | `dws_ads_daily_gmv.sql` | Kafka DWD → DWS（按日 upsert）+ ADS（print + MySQL 日 GMV）；过滤 0 元哨兵 |
 | `gmv_job.sql` | 一步版老链路（直接读 ODS → 按日 GMV → print）；用于对照，**不要和分层版同时跑** |
 | `cdc_test.sql` | 连通性冒烟测试：只读 `ods_orders` 直接 print，不经过 Kafka |
@@ -78,7 +78,7 @@ rt_dw.dws_daily_gmv_window（90 天；与连续聚合逐日差异 0）
 | `verify_rt_mysql.sql` | 实时层 MySQL 落地复核：行数、总额、DWD/ADS 逐日差异 |
 | `rt_dims_ddl.sql` | 维表 CDC 建表：`demo_db` 源维表 + `rt_dw` 目标维表（2 库 × 3 表） |
 | `load_dims.py` | 离线 parquet → `demo_db` 三维表（幂等）；自动执行维表 DDL 并逐行复核 |
-| `dim_cdc.sql` | 3 个 MySQL CDC source → 3 个 JDBC sink（一个作业，`rt_dw.ods_*`） |
+| `dim_cdc.sql` | 3 个 MySQL CDC source → 3 个 JDBC sink + 3 个 Kafka upsert sink（一个作业：`rt_dw.ods_*` + `dim_*_cdc`） |
 | `verify_dims.sql` | 维表行数、逐列差异、CRC32 指纹与增量验证 SQL |
 | `dws_daily_gmv_window.sql` | 事件时间窗口：读 DWD upsert topic 的 `event_time`，95 天 watermark + 1 天 TUMBLE，写 `rt_dw.dws_daily_gmv_window` |
 | `event_time_flush.py` | 输出 key\|value 格式的 0 元哨兵，推送到 DWD topic 以关闭最后一天窗口 |
@@ -91,7 +91,8 @@ rt_dw.dws_daily_gmv_window（90 天；与连续聚合逐日差异 0）
 
 ## 环境
 
-- **Flink**：1.20.6（Java 17），standalone；`conf/config.yaml` 里 `numberOfTaskSlots: 8`（当前测试环境）
+- **Flink**：1.20.6（Java 17），standalone；`conf/config.yaml` 里 `numberOfTaskSlots: 8`、
+  `taskmanager.memory.process.size: 4096m`（当前测试环境；DWD 流式维表 regular join 在默认 1728m 下会 OOM）
 - **Flink connector jar**（放在 `~/flink-1.20.6/lib`）：
   - `flink-sql-connector-mysql-cdc-3.4.0.jar`
   - `mysql-connector-j-8.4.0.jar`
@@ -118,11 +119,18 @@ docker run -d --name kafka -p 9092:9092 \
 # 1) 给源表加 event_time（幂等；已有 event_time 也会重算回填）
 ~/sparkenv/bin/python stream/backfill_event_time.py
 
-# 2) 先准备维表（DWD 的 lookup join 会读 rt_dw.ods_*）
+# 2) 先准备维表：load_dims.py 灌 demo_db；dim_cdc 双写 rt_dw + Kafka 维表 topic
+#    DWD 直接消费 Kafka 维表流，必须等 dim_users_cdc/dim_products_cdc/dim_region_cdc 到 20,000/200/6
 ~/projects/text2sql/.venv/bin/python stream/load_dims.py
-# 起 Flink 后先提交维表 CDC（若 rt_dw 维表数据已在，可跳过）
+# 起 Flink（TaskManager 4GB）；若还没有 dim_*_cdc 三个 topic，先建 compact topic：
+for t in dim_users_cdc dim_products_cdc dim_region_cdc; do
+  docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
+    --create --if-not-exists --topic "$t" --partitions 1 --replication-factor 1 \
+    --config cleanup.policy=compact
+done
 ~/flink-1.20.6/bin/start-cluster.sh
 ~/flink-1.20.6/bin/sql-client.sh -f stream/dim_cdc.sql
+# 等三个 Kafka 维表 topic offset 到 20,000 / 200 / 6，再提交 DWD
 
 # 3) 建 rt_dw 落地表（DWD + ADS）和 topic：ODS 两个；DWD / DWS 两个用 compact
 docker exec -i mysql8 mysql -uroot -p123456 < stream/rt_mysql_ddl.sql
@@ -173,9 +181,11 @@ done
 事件窗口每次重跑要重新发一次 0 元哨兵（记在 DWD topic 里；不要重复发）。
 
 从头重跑（包含 CDC）：先取消全部作业，删除 `ods_orders_cdc`、`ods_order_items_cdc`、`dwd_order_detail`、
-`dws_daily_gmv` 四个 topic，清空 checkpoint 目录 `/home/data/flink-checkpoints`，重新建 topic，
-再按 CDC → DWD → DWS/ADS + 事件窗口 → 哨兵的顺序提交。不要在旧 ODS topic 上直接重提 CDC，
-否则会追加第二份全量快照（坑 7）。DWD 的维表 lookup 依赖 `rt_dw.ods_*`，重跑前确保维表 CDC 已就绪。
+`dws_daily_gmv`、以及三个 `dim_*_cdc` 维表 topic，清空 checkpoint 目录 `/home/data/flink-checkpoints`，
+重新建 topic；先起 dim CDC 并等三个维表 topic 到 20,000 / 200 / 6，再按 CDC → DWD → DWS/ADS +
+事件窗口 → 哨兵的顺序提交。不要在旧 ODS topic 上直接重提 CDC，否则会追加第二份全量快照（坑 7）。
+DWD 直接消费 `dim_*_cdc` 维表流；重跑前确保维表 CDC 先完成任务。TaskManager 需要 4GB 内存
+（`taskmanager.memory.process.size: 4096m`），1.7GB 下流式维表 regular join 会 OOM。
 
 ## 对账与验证
 
@@ -195,8 +205,9 @@ done
    与 `ads_daily_gmv` 逐日差异 0；`window_start/window_end` 是每天 00:00:00 到次日
    00:00:00（1 天滚动窗口）。它读取 DWD topic 里的 `event_time`（不是 `order_date` 回放）；
    末尾 2026-07-15 的 0 元哨兵只用于推进 watermark，窗口输出按 `dt < 2026-04-01` 过滤。
-8. **DWD 维表字段**：`category` / `region_name` / `age_group` 在 DWD 作业里通过 JDBC lookup join
-   读取 `rt_dw.ods_*`（CDC 同步的维表），120,322 行全部非空；AI 层不再临时 join 维表。
+8. **DWD 维表字段**：`category` / `region_name` / `age_group` 由 DWD 直接消费 Kafka 维表流
+   `dim_users_cdc / dim_products_cdc / dim_region_cdc`（dim CDC 双写；regular join，非 temporal），
+   120,322 行全部非空；AI 层不再临时 join 维表。1728m TaskManager 下该 join 会 OOM；4096m 实测通过。
 9. **BI 对账**：`docs/rt_dashboard.png` 读 `dw_ads.daily_gmv` 与 `rt_dw.ads_daily_gmv`，
    校验 90 天对齐、两边总额 931,323,579.76、最大日差 2.79e-08 元（容差 0.01 元）、
    超阈值天数 0；另有 `docs/rt_dashboard.csv` 可审计。
@@ -266,7 +277,8 @@ docker exec -i mysql8 mysql --default-character-set=utf8mb4 -uroot -p123456 \
 先校验离线 parquet 行数/主键再灌数，使用逐表事务 `DELETE + INSERT`（会产生行级 binlog），
 可重复运行。`dim_cdc.sql` 里三个 source 使用固定 `server-id` 7101/7102/7103，重提之前必须
 先取消旧作业（否则 server id 会占用）。维表的 `price` 用 `DECIMAL(10,2)`；离线是 DOUBLE，
-但 200/200 行转换无误差；DWD 作业用 JDBC lookup join 读 `rt_dw.ods_*` 补齐 DWD 维表字段；
+但 200/200 行转换无误差；`dim_cdc.sql` 同时写 `rt_dw.ods_*` 和 Kafka `dim_*_cdc`；
+DWD 直接消费 Kafka 维表流（regular join，非 temporal）补齐 DWD 维表字段；
 `ai/db.py` 的实时 DWD 视图直接读 `rt_dw.dwd_order_detail`（不再临时 join 维表）。
 
 ## 实时 BI 看板
@@ -326,7 +338,7 @@ python3 -m venv /home/data/bi_env
 | 3 | timezone offset 校验失败；event_time 写入 MySQL 少 8 小时 | MySQL 是 UTC，Flink 默认 Asia/Shanghai；JDBC sink 用 `serverTimezone=UTC` 会把本地 TIMESTAMP 转 UTC | CDC source 加 `server-time-zone='UTC'`；DWD 作业加 `table.local-time-zone='Asia/Shanghai'`，MySQL sink 用 `serverTimezone=Asia/Shanghai` |
 | 4 | 第二个作业一直 RESTARTING | 只有 1 个 slot | `config.yaml` 的 `numberOfTaskSlots` 改成 4，重启集群 |
 | 5 | `ClassNotFoundException: KafkaSink` | jar 加了但没重启 / 旧 TaskManager 残留 | stop-cluster，清残留进程，再 start-cluster |
-| 6 | join 报 state 超限（13.5MB > 5MB） | 默认 checkpoint 存在 JobManager 内存里 | `execution.checkpointing.storage = 'filesystem'` |
+| 6 | join 报 state 超限；DWD 流式维表 join 后 TaskManager OOM | 默认 checkpoint 在 JM 内存；TM 默认 1728m 装不下 regular join 状态 | checkpoint 改 filesystem；`taskmanager.memory.process.size` 提到 4096m 后通过 |
 | 7 | 总 GMV 偏大 24 倍 | 取消重提 → 重新做全量快照 → topic 多份数据 | 删 topic，只重提一次 CDC，等快照完成后再跑 join |
 | 8 | `flink cancel` 报 cannot parse JobID | 手打的 ID 少了位（31 vs 32） | 用 `grep -o '[0-9a-f]\{32\}'` 自动抓 |
 | 9 | 分层时 upsert-kafka 源配 `scan.startup.mode` 报 Unsupported options | upsert-kafka 源固定从最早 offset 消费，不支持该配置 | 删掉该配置；重置时删 topic / 清 checkpoint |
@@ -340,10 +352,11 @@ python3 -m venv /home/data/bi_env
   **事件时间窗口** `dws_daily_gmv_window.sql`，读 DWD 的 `event_time`，用 watermark + 1 天 TUMBLE，
   结果与连续聚合逐日一致。`event_time` 是历史快照上补的确定性日内时间，不是线上埋点；
   95 天 watermark 是为快照乱序做的 bootstrap 容忍，真实线上增量流应改为分钟级。
-- 实时维表 CDC 已落地到 `rt_dw`（`dim_cdc.sql` 一个作业三路）；离线源维表由
-  `load_dims.py` 初始化，增删改靠 Flink CDC 持续同步。DWD 作业通过 JDBC lookup join 读取
-  `rt_dw.ods_*`，直接补齐 `category / region_name / age_group`；AI 层不再临时 join。
-  严格说这是 lookup join，不是把维表流直接 temporal join 进 DWD；若要做纯流式维表 join，
-  还需要给维表流加时间语义和版本化表。
+- 实时维表 CDC 已落地到 `rt_dw` + Kafka `dim_*_cdc`（`dim_cdc.sql` 一个作业三路双写）；离线源维表由
+  `load_dims.py` 初始化，增删改靠 Flink CDC 持续同步。DWD 直接消费 Kafka 维表流，用 regular join
+  补齐 `category / region_name / age_group`；AI 层不再临时 join。**这是 regular stream join，不是
+  temporal join**：维表变更会触发 DWD 对应行重新输出（upsert 覆盖），不是按事件时间对齐历史版本；
+  当前路径需要 TaskManager 4GB（默认 1728m 会 OOM）。
 - 实时 vs 离线的静态对账看板 + 交互式 Streamlit 看板均已交付（只读、历史快照、非实时生产）；
-  下一步可做真实业务事件时间接入、把 lookup join 升级为维表流 temporal join、以及看板认证/告警/生产部署。
+  下一步可做真实业务事件时间接入、把 regular join 升级为 temporal join（需版本化维表）、
+  以及看板认证/告警/生产部署。
