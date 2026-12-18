@@ -1,6 +1,7 @@
 -- DWD 层：读取 ODS 两个 CDC topic，join 订单 + 明细，只保留 paid
--- 维度：通过 JDBC lookup join 直接读取 CDC 同步后的 rt_dw.ods_users / ods_products / ods_region
---       （维表 CDC 作业先运行；DWD 不再依赖 AI 层临时 join 维表）
+-- 维度：直接消费 Kafka 维表流 dim_users_cdc / dim_products_cdc / dim_region_cdc
+--       （由 stream/dim_cdc.sql 从 demo_db CDC 双写；regular stream join，非 temporal join；
+--        需要先等维表 CDC 全量快照写完，再启动 DWD；当前 TaskManager 建议 4GB）
 -- 事件时间：orders.event_time 进入 DWD，并随 DWD upsert topic 下发给事件时间窗口作业
 -- 两路 sink：Kafka upsert dwd_order_detail + MySQL rt_dw.dwd_order_detail
 SET 'execution.checkpointing.interval' = '5s';
@@ -41,7 +42,7 @@ CREATE TABLE items_src (
   'format' = 'debezium-json'
 );
 
--- 维表：CDC 作业已把 demo_db 三维表同步到 rt_dw.ods_*；DWD 用 lookup join 直接读取
+-- 维表：dim_cdc.sql 把 demo_db 三维表同时写入 Kafka dim_*_cdc；DWD 直接消费维表流
 CREATE TABLE dim_users (
   user_id INT,
   user_name STRING,
@@ -51,14 +52,12 @@ CREATE TABLE dim_users (
   reg_date DATE,
   PRIMARY KEY (user_id) NOT ENFORCED
 ) WITH (
-  'connector' = 'jdbc',
-  'url' = 'jdbc:mysql://localhost:3306/rt_dw?useSSL=false&serverTimezone=UTC&characterEncoding=UTF-8',
-  'table-name' = 'ods_users',
-  'username' = 'cdc',
-  'password' = '123456',
-  'driver' = 'com.mysql.cj.jdbc.Driver',
-  'lookup.cache.max-rows' = '20000',
-  'lookup.cache.ttl' = '10 min'
+  'connector' = 'upsert-kafka',
+  'topic' = 'dim_users_cdc',
+  'properties.bootstrap.servers' = 'localhost:9092',
+  'properties.group.id' = 'dwd_dim_users',
+  'key.format' = 'json',
+  'value.format' = 'json'
 );
 
 CREATE TABLE dim_products (
@@ -68,14 +67,12 @@ CREATE TABLE dim_products (
   price DECIMAL(10, 2),
   PRIMARY KEY (product_id) NOT ENFORCED
 ) WITH (
-  'connector' = 'jdbc',
-  'url' = 'jdbc:mysql://localhost:3306/rt_dw?useSSL=false&serverTimezone=UTC&characterEncoding=UTF-8',
-  'table-name' = 'ods_products',
-  'username' = 'cdc',
-  'password' = '123456',
-  'driver' = 'com.mysql.cj.jdbc.Driver',
-  'lookup.cache.max-rows' = '200',
-  'lookup.cache.ttl' = '10 min'
+  'connector' = 'upsert-kafka',
+  'topic' = 'dim_products_cdc',
+  'properties.bootstrap.servers' = 'localhost:9092',
+  'properties.group.id' = 'dwd_dim_products',
+  'key.format' = 'json',
+  'value.format' = 'json'
 );
 
 CREATE TABLE dim_region (
@@ -83,14 +80,12 @@ CREATE TABLE dim_region (
   region_name STRING,
   PRIMARY KEY (region_id) NOT ENFORCED
 ) WITH (
-  'connector' = 'jdbc',
-  'url' = 'jdbc:mysql://localhost:3306/rt_dw?useSSL=false&serverTimezone=UTC&characterEncoding=UTF-8',
-  'table-name' = 'ods_region',
-  'username' = 'cdc',
-  'password' = '123456',
-  'driver' = 'com.mysql.cj.jdbc.Driver',
-  'lookup.cache.max-rows' = '6',
-  'lookup.cache.ttl' = '10 min'
+  'connector' = 'upsert-kafka',
+  'topic' = 'dim_region_cdc',
+  'properties.bootstrap.servers' = 'localhost:9092',
+  'properties.group.id' = 'dwd_dim_region',
+  'key.format' = 'json',
+  'value.format' = 'json'
 );
 
 CREATE TABLE dwd_sink (
@@ -149,12 +144,12 @@ SELECT o.order_id,
        CAST(o.event_time AS STRING) AS event_time,
        i.quantity,
        i.unit_price,
-       i.quantity * i.unit_price AS amount,
-       PROCTIME() AS proc_time
+       i.quantity * i.unit_price AS amount
 FROM orders_src o
 JOIN items_src i ON o.order_id = i.order_id
 WHERE o.order_status = 'paid';
 
+-- 流式维表 join（regular join，不是 temporal join）：维表 CDC 首轮全量快照写完后再启动 DWD
 CREATE TEMPORARY VIEW dwd_detail AS
 SELECT b.order_id,
        b.item_id,
@@ -173,9 +168,9 @@ SELECT b.order_id,
        b.order_date,
        b.event_time
 FROM base b
-JOIN dim_users FOR SYSTEM_TIME AS OF b.proc_time u ON b.user_id = u.user_id
-JOIN dim_products FOR SYSTEM_TIME AS OF b.proc_time p ON b.product_id = p.product_id
-JOIN dim_region FOR SYSTEM_TIME AS OF b.proc_time r ON u.region_id = r.region_id;
+JOIN dim_users u ON b.user_id = u.user_id
+JOIN dim_products p ON b.product_id = p.product_id
+JOIN dim_region r ON u.region_id = r.region_id;
 
 BEGIN STATEMENT SET;
 INSERT INTO dwd_sink

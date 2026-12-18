@@ -1,9 +1,11 @@
--- 实时维表 CDC：demo_db 三张维表（binlog）→ Flink CDC → rt_dw 三张维表（JDBC upsert）
+-- 实时维表 CDC：demo_db 三张维表（binlog）→ Flink CDC
+--   → rt_dw 三张维表（JDBC upsert，供 AI/BI 查询与维表复核）
+--   → Kafka 三张维表 topic（upsert-kafka，供 DWD 流式维表 join 直接消费）
 --
--- 一条 statement set = 一个 Flink 作业（3 条独立的 source → sink 管道）：
---   demo_db.ods_users      → rt_dw.ods_users      （PK user_id）
---   demo_db.ods_products   → rt_dw.ods_products   （PK product_id）
---   demo_db.ods_region     → rt_dw.ods_region     （PK region_id）
+-- 一条 statement set = 一个 Flink 作业（3 条 source → 2 个 sink 管道）：
+--   demo_db.ods_users      → rt_dw.ods_users + dim_users_cdc      （PK user_id）
+--   demo_db.ods_products   → rt_dw.ods_products + dim_products_cdc（PK product_id）
+--   demo_db.ods_region     → rt_dw.ods_region + dim_region_cdc    （PK region_id）
 --
 -- 前置步骤：
 --   1) 建源表 + 目标表：rt_dims_ddl.sql（load_dims.py 会自动执行）
@@ -140,8 +142,51 @@ CREATE TABLE region_sink (
   'driver' = 'com.mysql.cj.jdbc.Driver'
 );
 
+-- Kafka 维表 topic：DWD 直接作为流式维表源（upsert-kafka，PK 与维表一致）
+CREATE TABLE users_kafka_sink (
+  user_id    INT,
+  user_name  STRING,
+  gender     STRING,
+  age        INT,
+  region_id  INT,
+  reg_date   DATE,
+  PRIMARY KEY (user_id) NOT ENFORCED
+) WITH (
+  'connector' = 'upsert-kafka',
+  'topic' = 'dim_users_cdc',
+  'properties.bootstrap.servers' = 'localhost:9092',
+  'key.format' = 'json',
+  'value.format' = 'json'
+);
+
+CREATE TABLE products_kafka_sink (
+  product_id    INT,
+  product_name  STRING,
+  category      STRING,
+  price         DECIMAL(10, 2),
+  PRIMARY KEY (product_id) NOT ENFORCED
+) WITH (
+  'connector' = 'upsert-kafka',
+  'topic' = 'dim_products_cdc',
+  'properties.bootstrap.servers' = 'localhost:9092',
+  'key.format' = 'json',
+  'value.format' = 'json'
+);
+
+CREATE TABLE region_kafka_sink (
+  region_id    INT,
+  region_name  STRING,
+  PRIMARY KEY (region_id) NOT ENFORCED
+) WITH (
+  'connector' = 'upsert-kafka',
+  'topic' = 'dim_region_cdc',
+  'properties.bootstrap.servers' = 'localhost:9092',
+  'key.format' = 'json',
+  'value.format' = 'json'
+);
+
 -- ============================================================================
--- 一个作业跑三路：statement set 保证三条管道在同一个 JobGraph 里提交
+-- 一个作业跑三路：statement set 保证六条管道在同一个 JobGraph 里提交
 -- ============================================================================
 BEGIN STATEMENT SET;
 
@@ -154,6 +199,18 @@ SELECT product_id, product_name, category, price
 FROM products_cdc;
 
 INSERT INTO region_sink
+SELECT region_id, region_name
+FROM region_cdc;
+
+INSERT INTO users_kafka_sink
+SELECT user_id, user_name, gender, age, region_id, reg_date
+FROM users_cdc;
+
+INSERT INTO products_kafka_sink
+SELECT product_id, product_name, category, price
+FROM products_cdc;
+
+INSERT INTO region_kafka_sink
 SELECT region_id, region_name
 FROM region_cdc;
 
