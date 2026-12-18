@@ -255,6 +255,8 @@ DWS（按日）→ ADS。DWD 与 ADS 同时经 JDBC sink 落到 MySQL `rt_dw`。
 [`stream/BI_README.md`](stream/BI_README.md)，截图见 [`docs/interactive_bi.png`](docs/interactive_bi.png)，
 验证记录见 [`docs/interactive_bi.md`](docs/interactive_bi.md)。
 
+<p align="center"><img src="docs/interactive_bi.png" alt="交互式 BI 看板：90 天趋势、日差、品类/年龄、5 项健康校验" width="820"></p>
+
 ## 9. 自然语言取数与服务
 
 `ai/` 下是 Text2SQL 取数层：中文问题 → 路由选表 → LLM 生成 DuckDB SQL + 自报假设 → 5 条断言校验。
