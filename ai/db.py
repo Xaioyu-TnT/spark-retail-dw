@@ -27,9 +27,29 @@ def _parquet_view(con, name):
     con.execute(f"CREATE OR REPLACE VIEW {name} AS SELECT * FROM read_parquet('{path}')")
 
 
+def _lock_external_access(con, allow_dir=None):
+    """查询阶段锁定 DuckDB 的文件系统访问。
+
+    - offline：只允许读 warehouse_star 目录，其他文件仍被拒绝；
+    - realtime：只用已 ATTACH 的 MySQL，外部文件访问全部关闭；
+    - 旧版 DuckDB 不支持这些 setting 时保持原状，避免破坏可用性。
+    """
+    if allow_dir:
+        try:
+            con.execute(f"SET allowed_directories = ['{allow_dir}']")
+        except duckdb.Error:
+            return False
+    try:
+        con.execute("SET enable_external_access = false")
+    except duckdb.Error:
+        return False
+    return True
+
+
 def _connect_offline(con):
     for name in TABLES:
         _parquet_view(con, name)
+    _lock_external_access(con, allow_dir=BASE)
 
 
 def _connect_realtime(con):
@@ -89,6 +109,7 @@ def _connect_realtime(con):
         JOIN ods_region r ON u.region_id = r.region_id
         JOIN ods_products p ON d.product_id = p.product_id
     """)
+    _lock_external_access(con)
 
 
 def connect(source="offline", verbose=True):

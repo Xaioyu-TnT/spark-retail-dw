@@ -126,7 +126,9 @@ python jobs/dashboard.py
 │  ├─ chk_v2.py          结果校验
 │  ├─ prep_bi.py         ADS → MySQL
 │  └─ dashboard.py       看板出图
-├─ scripts/run_daily.sh  每日调度脚本（cron 调用）
+├─ scripts/
+│  ├─ run_daily.sh       每日调度脚本（cron 调用）
+│  └─ realtime_quality_gate.py  实时链路自动质量门（29 项）
 ├─ stream/               实时链路：MySQL CDC → Kafka → Flink（见 stream/README.md）
 ├─ ai/                   自然语言取数层（Text2SQL，见 ai/README.md）
 ├─ docs/                 看板图、血缘图、项目复盘、数据质量与调度说明
@@ -234,6 +236,7 @@ check_quality（SSH 回宿主机，5 条断言，9s）
 | 事件时间窗口 | 回放 topic + watermark + TUMBLE：90 个日窗口，合计 931,323,579.76 |
 | 维表 CDC | `demo_db.ods_users/products/region` → Flink CDC → `rt_dw`：20,000 / 200 / 6 行 |
 | BI 对账 | 实时 vs 离线日 GMV 看板：90 天，最大日差 2.79e-08 元，0 天超阈值 |
+| 自动质量门 | `scripts/realtime_quality_gate.py`：源库/DWD/ADS/事件窗口/维表共 29 项 | 29/29 PASS，退出码 0 |
 | 对账 | DWS / ADS / MySQL 源库逐日对比，最大浮点差 2.8e-08 |
 | 踩坑 | 11 条（MySQL 8.4 / 认证 / UTC / slot / checkpoint / 重复快照 / upsert-kafka / watermark / utf8mb4 等） |
 
@@ -246,7 +249,7 @@ check_quality（SSH 回宿主机，5 条断言，9s）
 支持离线 parquet 与实时 MySQL 两套**表名/字段完全一致**的数据源，因此同一条 SQL 可在两边执行：
 
 - `--source offline|realtime|compare`：对比模式只生成一次 SQL，两边各跑一次并逐行比对
-- SQL 防护：只允许单条 SELECT / WITH，DDL/DML、多语句和 read_parquet 等外部读取会被拒绝
+- SQL 防护：只允许单条 SELECT / WITH，DDL/DML、多语句、`read_*` / `*_scan` / `parquet_*` / `query` 等外部读取与动态 SQL 会被拒绝；DuckDB 查询阶段关闭外部文件访问（离线仅放行项目数据目录，实时只用 MySQL）
 - FastAPI：`GET /health`、`POST /ask`（请求体 `{question, source}`）；`/ask` 需要 `X-API-Key`，
   每个 Key 60 秒窗口限流（默认 30 次，429 + `Retry-After`）
 - 测试：22 个 pytest 用例覆盖正常、空结果、坏 SQL、越权、双源对比、鉴权与限流；报告在 `ai/report.html`
@@ -262,6 +265,7 @@ check_quality（SSH 回宿主机，5 条断言，9s）
   主 DWS 仍是按日连续聚合；事件时间窗口已用排序回放 + watermark 验证，生产还需真实事件时间、
   乱序与迟到处理。维表源由 `load_dims.py` 从离线 parquet 初始化，增删改由 Flink CDC 同步。
 - Text2SQL 测试里的 LLM 被 mock 以保证确定性；FastAPI 已有单 Key 鉴权和进程内限流，
-  但还没做审计日志、多 Key 轮换、TLS 和分布式限流。
+  但还没做审计日志、多 Key 轮换、TLS 和分布式限流。SQL 防护是静态规则 + DuckDB 查询阶段
+  关闭外部访问，不是完整 SQL 解析器；生产仍要只读账号与网络隔离。
 - 零售数据集为「UCI Online Retail schema 的同分布合成数据」：公开数据集下载受限（约 10 KB/s
   且不支持断点续传，30 分钟未取到完整包），故用幂律分布 + 季节波动模拟，ETL 可直接切真实文件。

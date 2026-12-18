@@ -17,7 +17,7 @@ LLM 最容易犯的错不是语法错，是**给一个看起来正常的错答�
 
 1. **自报假设**：「卖得最好」按销售额还是销量，必须在执行前写出来
 2. **断言校验**：把数仓里的 5 条断言搬到取数结果上
-3. **SQL 防护**：只允许单条 `SELECT` / `WITH ... SELECT`；DDL/DML、多语句、`read_parquet` 等外部读取函数都会被拒绝
+3. **SQL 防护**：只允许单条 `SELECT` / `WITH ... SELECT`；DDL/DML、多语句、`read_*` / `*_scan` / `parquet_*` / `query` 等外部读取和动态 SQL 函数都会被拒绝；双引号伪装函数名也拦截
 
 ## 断言映射
 
@@ -169,4 +169,5 @@ pytest --html=report.html --self-contained-html
 - **实时维表由 CDC 同步**：`demo_db.ods_*` → Flink CDC → `rt_dw.ods_*`；但 `demo_db` 的维表初始数据仍由 `load_dims.py` 从离线 parquet 灌入，不是在线业务系统
 - **实时源当前是快照回放**：按日 `GROUP BY` 是连续聚合；事件时间窗口另用排序回放 + watermark 验证（见 `stream/README.md`），实时数据是 2026-01-01~03-31 的快照
 - **测试里的 LLM 被 mock**：保证确定性；真实模型评测用 `compare.py`，结果受模型波动影响
-- **FastAPI 已有单 Key 鉴权与进程内限流**，但还没做审计日志 / 多 Key 轮换 / 分布式限流；`SELECT` 防护只是应用层的白名单，生产环境还要 TLS、数据库只读账号与网络隔离
+- **FastAPI 已有单 Key 鉴权与进程内限流**，但还没做审计日志 / 多 Key 轮换 / 分布式限流；`SELECT` 防护是静态规则 + DuckDB 查询阶段关闭外部访问，不是完整 SQL 解析器，生产仍要 TLS、只读账号与网络隔离
+- **DuckDB 权限**：查询阶段外部访问关闭（offline 仅放行 `warehouse_star` 目录，realtime 只用已 ATTACH 的 MySQL），依赖 DuckDB 2.x 的 `allowed_directories` / `enable_external_access`

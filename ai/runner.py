@@ -16,25 +16,29 @@ _FORBIDDEN = re.compile(
     r"VACUUM|CHECKPOINT|BEGIN|COMMIT|ROLLBACK)\b",
     re.I,
 )
+# 文件读取/扫描类函数：DuckDB 的 read_*、*_scan、parquet_* 都拒绝；
+# 另拦掉会执行动态 SQL 的 query / query_table 等，避免绕过字符串扫描。
 _FILE_FUNCS = re.compile(
-    r"\b(read_parquet|read_csv|read_csv_auto|read_json|read_json_auto|"
-    r"read_text|read_blob|glob|parquet_scan|csv_scan)\b",
+    r"\b(read_[a-z0-9_]+|[a-z0-9_]+_scan|parquet_[a-z0-9_]+|glob|st_read|add_parquet_key)\b",
+    re.I,
+)
+_DYNAMIC_FUNCS = re.compile(
+    r"\b(query|query_table|json_execute_serialized_sql|json_deserialize_sql)\b",
     re.I,
 )
 
 
 def _strip_literals_and_comments(sql: str) -> str:
-    """把字符串字面量 / 注释替换成空格，避免误伤或漏判。"""
+    """去掉单引号字符串字面量 / 注释；双引号标识符保留，防止用 "read_parquet" 伪装函数名。"""
     out = []
     i, n = 0, len(sql)
     while i < n:
         c = sql[i]
-        if c in ("'", '"'):
-            quote = c
+        if c == "'":
             i += 1
             while i < n:
-                if sql[i] == quote:
-                    if i + 1 < n and sql[i + 1] == quote:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
                         i += 2
                         continue
                     i += 1
@@ -76,6 +80,9 @@ def check_sql(sql: str):
     m = _FILE_FUNCS.search(s)
     if m:
         return f"不允许读取外部文件：{m.group(0)}"
+    m = _DYNAMIC_FUNCS.search(s)
+    if m:
+        return f"不允许执行动态 SQL：{m.group(0)}"
     return None
 
 

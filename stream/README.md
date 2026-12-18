@@ -74,6 +74,7 @@ dwd_order_event_replay（按 order_date 排序的 120,323 条回放）
 | `rt_window_ddl.sql` | 事件时间窗口结果表的 DDL |
 | `verify_window.sql` | 事件时间窗口结果复核：90 天 / 总额 / 与 DWS 逐日差异 |
 | `realtime_dashboard.py` | 实时 vs 离线日 GMV 对账 BI 看板（读两张 GMV 表并校验） |
+| `../scripts/realtime_quality_gate.py` | 实时链路自动质量门：源库 / DWD / ADS / 事件窗口 / 维表 CDC 共 29 项硬校验 |
 
 ## 环境
 
@@ -239,6 +240,23 @@ docker exec -i mysql8 mysql --default-character-set=utf8mb4 -uroot -p123456 \
 
 当前结果：90 天对齐；两边总额均 931,323,579.76；最大日差 2.79e-08 元；差异天数 0。
 看板见 [docs/rt_dashboard.png](../docs/rt_dashboard.png)。
+
+## 自动质量门
+
+```bash
+# 实时链路全量复核：源库 / DWD / ADS / 事件时间窗口 / 维表 CDC
+~/sparkenv/bin/python scripts/realtime_quality_gate.py
+```
+
+当前实测 **29/29 PASS**，退出码 0。覆盖：
+
+- 源库：orders 100,000、items 200,008、paid 明细 120,322、paid 订单 60,200、paid GMV 931,323,579.76、90 天
+- DWD：行数 / 主键去重 / 订单数 / GMV / 日期数
+- ADS：90 行 / 90 天 / GMV；DWD↔ADS 日期集合与逐日 GMV 差异
+- 事件时间窗口：90 行 / 90 天 / GMV；窗口↔ADS 日期集合与逐日 GMV 差异
+- 维表 CDC：20,000 / 200 / 6 行，源/目标内容指纹一致
+
+退出码约定：0 通过；1 有校验失败；2 连接或查询出错。适合接到定时任务做质量门，输出日志即可。
 
 ## 踩过的坑
 

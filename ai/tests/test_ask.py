@@ -94,6 +94,13 @@ def test_sql_guard_unit():
     assert "只允许 SELECT" in check_sql("DROP TABLE x")
     assert "只允许单条" in check_sql("SELECT 1; DROP TABLE x")
     assert "外部文件" in check_sql("SELECT * FROM read_parquet('/etc/passwd')")
+    assert "外部文件" in check_sql('SELECT * FROM "read_parquet"(\'/etc/passwd\')')  # 引号伪装
+    assert "外部文件" in check_sql("SELECT * FROM read_ndjson('/etc/passwd')")
+    assert "外部文件" in check_sql("SELECT * FROM parquet_metadata('/x.parquet')")
+    assert "外部文件" in check_sql("SELECT * FROM sqlite_scan('/x.db', 't')")
+    assert "动态 SQL" in check_sql("SELECT * FROM query('SELECT 1')")
+    assert "动态 SQL" in check_sql('SELECT * FROM "query"(\'SELECT 1\')')
+    assert check_sql("SELECT DATE_TRUNC('day', CURRENT_DATE)") is None
 
 
 def test_schema_parity():
@@ -105,3 +112,10 @@ def test_schema_parity():
         assert [c[0] for c in off_cols] == [c[0] for c in rt_cols], name
         assert con_off.execute(f"SELECT count(*) FROM {name}").fetchone()[0] == expect
         assert con_rt.execute(f"SELECT count(*) FROM {name}").fetchone()[0] == expect
+
+    # 查询阶段应关闭 DuckDB 的外部文件访问（offline 只放行 warehouse_star）
+    for con in (con_off, con_rt):
+        ext = str(con.execute("SELECT current_setting('enable_external_access')").fetchone()[0]).lower()
+        assert ext == "false"
+        with pytest.raises(Exception):
+            con.execute("SELECT * FROM read_parquet('/etc/hosts')")
