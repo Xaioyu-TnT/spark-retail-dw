@@ -1,0 +1,11 @@
+# 交互式 BI 看板（stream/interactive_bi.py）独立依赖
+# 与 ai/ 的虚拟环境隔离；建议安装到独立 venv，例如 /home/data/bi_env
+# 安装（VM 上 pypi.org 不通，可用清华 / 阿里云镜像）：
+#   python3 -m venv /home/data/bi_env
+#   /home/data/bi_env/bin/pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r stream/requirements_bi.txt
+# 运行环境：Python 3.12.3（VM 实测）
+streamlit==1.68.0
+plotly==7.2.0
+pandas==3.1.2
+SQLAlchemy==2.1.10
+PyMySQL==1.2.4

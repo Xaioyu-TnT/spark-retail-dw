@@ -27,6 +27,7 @@
 | DWD 维表关联 | DWD 作业内 JDBC lookup join 读 `rt_dw.ods_*`，直接补齐 category / region_name / age_group | 120,322 行维表字段全非空；AI 层不再 join |
 | 事件时间窗口 | 源表补齐 `event_time`（日内时间）→ DWD → watermark + 1 天 TUMBLE | 90 天；931,323,579.76；与 DWS 逐日差异 0 |
 | 实时 BI | 实时 vs 离线日 GMV 对账看板 | 90 天；最大日差 2.79e-08 元；0 天超阈值 |
+| 交互式 BI | Streamlit + Plotly 读离线 `dw_ads` 与实时 `rt_dw`；趋势/差值/品类/年龄/日期筛选/健康校验/降级 | 5/5 对账 PASS；[截图](docs/interactive_bi.png)、[验证记录](docs/interactive_bi.md)、[说明](stream/BI_README.md) |
 | 自然语言取数 | LLM 生成 DuckDB SQL + 5 条断言 + SELECT-only 防护；离线/实时/对比 | 10/10；3 个坏 SQL 全拦；双边 10/10 |
 | 服务与测试 | FastAPI `/ask`（多 Key + 限流 + 审计日志 + 可选 HTTPS）+ pytest 接口自动化 | 52 passed；报告 [`ai/report.html`](ai/report.html) |
 
@@ -242,12 +243,17 @@ DWS（按日）→ ADS。DWD 与 ADS 同时经 JDBC sink 落到 MySQL `rt_dw`。
 | 事件时间窗口 | 读 DWD 的 `event_time`，95 天 watermark bootstrap + 1 天 TUMBLE：90 个日窗口，合计 931,323,579.76 |
 | 维表 CDC | `demo_db.ods_users/products/region` → Flink CDC → `rt_dw`：20,000 / 200 / 6 行 |
 | BI 对账 | 实时 vs 离线日 GMV 看板：90 天，最大日差 2.79e-08 元，0 天超阈值 |
+| 交互式 BI | Streamlit 看板读 `dw_ads` / `rt_dw`：90 天趋势、日差、品类/年龄、日期筛选、5 项健康校验与自动降级；只读、非实时生产 |
 | 自动质量门 | `scripts/realtime_quality_gate.py`：源库/DWD/ADS/事件窗口/维表共 29 项 | 29/29 PASS，退出码 0 |
 | 对账 | DWS / ADS / MySQL 源库逐日对比，最大浮点差 2.8e-08 |
 | 踩坑 | 11 条（MySQL 8.4 / 认证 / UTC / slot / checkpoint / 重复快照 / upsert-kafka / watermark / utf8mb4 等） |
 
 启动步骤、文件说明、验证结果见 [`stream/README.md`](stream/README.md)；分层 SQL、维表 CDC、
 事件时间窗口与实时 BI 脚本在 `stream/` 目录下，源库 DDL、实时 MySQL DDL 与复核 SQL 也放在那里。
+交互式 BI（Streamlit + Plotly）在 `stream/interactive_bi.py`，读离线 `dw_ads` 与实时 `rt_dw`，
+提供 90 天趋势、日差、品类/年龄、日期筛选、健康校验与自动降级；说明见
+[`stream/BI_README.md`](stream/BI_README.md)，截图见 [`docs/interactive_bi.png`](docs/interactive_bi.png)，
+验证记录见 [`docs/interactive_bi.md`](docs/interactive_bi.md)。
 
 ## 9. 自然语言取数与服务
 
@@ -270,6 +276,8 @@ DWS（按日）→ ADS。DWD 与 ADS 同时经 JDBC sink 落到 MySQL `rt_dw`。
 - 模拟业务数据为均匀随机分布，品类占比接近 18%；真实零售数据（`etl_real.py`）才体现长尾。
 - 运行在 local 模式，未验证 YARN/K8s 提交；已用 DolphinScheduler 编排「增量 ETL → 质量校验」，
   但还没有做生产级高可用、告警和重试演练。
+- 实时 BI 已有静态对账 PNG + Streamlit 交互式看板（只读、90 天历史快照、非实时生产）；看板无登录/权限、
+  无生产部署与告警，默认沿用演示级 MySQL 账号，生产需反代 + 只读账号/SSO 或迁移 BI 工具。
 - 实时链路 DWD / DWS 已落 Kafka，DWD / ADS / 维表 / 窗口结果已落 MySQL；ADS 保留 print。
   主 DWS 仍是按日连续聚合；事件时间窗口读源表补充的 `event_time`，历史快照乱序用 95 天
   watermark bootstrap + 0 元哨兵收卷，**不是接入了真实线上埋点**；生产要换成真实业务事件时间、

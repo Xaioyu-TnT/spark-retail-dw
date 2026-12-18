@@ -85,6 +85,8 @@ rt_dw.dws_daily_gmv_window（90 天；与连续聚合逐日差异 0）
 | `rt_window_ddl.sql` | 事件时间窗口结果表的 DDL |
 | `verify_window.sql` | 事件时间窗口结果复核：90 天 / 总额 / 与 DWS 逐日差异 |
 | `realtime_dashboard.py` | 实时 vs 离线日 GMV 对账 BI 看板（读两张 GMV 表并校验） |
+| `interactive_bi.py` | Streamlit + Plotly 交互式 BI（趋势/差值/品类/年龄/筛选/健康校验/降级） |
+| `requirements_bi.txt` / `BI_README.md` | 交互式 BI 的独立依赖与启动/口径/验证说明 |
 | `../scripts/realtime_quality_gate.py` | 实时链路自动质量门：源库 / DWD / ADS / 事件窗口 / 维表 CDC 共 29 项硬校验 |
 
 ## 环境
@@ -208,6 +210,9 @@ done
 orders  100000
 items   200008
 paid_gmv 931323579.76
+event_time_days 90
+event_time_nulls 0
+event_time_bad_date 0
 ```
 
 ## 事件时间窗口（真实 event_time + watermark + TUMBLE）
@@ -275,6 +280,26 @@ docker exec -i mysql8 mysql --default-character-set=utf8mb4 -uroot -p123456 \
 当前结果：90 天对齐；两边总额均 931,323,579.76；最大日差 2.79e-08 元；差异天数 0。
 看板见 [docs/rt_dashboard.png](../docs/rt_dashboard.png)。
 
+### 交互式 BI 看板（Streamlit + Plotly）
+
+在同一个 `spark-retail-dw` 上新增的只读看板：读离线 `dw_ads` 与实时 `rt_dw`，展示
+90 天趋势、离线 vs 实时日差、品类排行、年龄结构、KPI、日期范围/实时口径/结构口径筛选、
+5 项健康校验与自动降级；页面有「快照 · 非实时生产」标注。核心 3 项校验不通过时会停止出图，
+窗口 DWS / 区间结构不可用或对账不过时自动降级为 ADS 全量口径。
+
+```bash
+# 独立 venv（不污染 ai/）
+python3 -m venv /home/data/bi_env
+/home/data/bi_env/bin/pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r stream/requirements_bi.txt
+/home/data/bi_env/bin/streamlit run stream/interactive_bi.py \
+  --server.port 8501 --server.address 0.0.0.0 --server.headless true \
+  --browser.gatherUsageStats false
+```
+
+实测：核心 3 项 + 增强 2 项均 PASS；离线/实时/窗口 90 天、931,323,579.76、最大日差约 2.98e-08 元；
+详情见 [stream/BI_README.md](BI_README.md)、[docs/interactive_bi.md](../docs/interactive_bi.md)；
+截图见 [docs/interactive_bi.png](../docs/interactive_bi.png)。
+
 ## 自动质量门
 
 ```bash
@@ -320,5 +345,5 @@ docker exec -i mysql8 mysql --default-character-set=utf8mb4 -uroot -p123456 \
   `rt_dw.ods_*`，直接补齐 `category / region_name / age_group`；AI 层不再临时 join。
   严格说这是 lookup join，不是把维表流直接 temporal join 进 DWD；若要做纯流式维表 join，
   还需要给维表流加时间语义和版本化表。
-- 实时 vs 离线的 BI 对账看板已生成；下一步可做交互式看板、真实业务事件时间接入、
-  以及把 lookup join 升级为维表流 temporal join。
+- 实时 vs 离线的静态对账看板 + 交互式 Streamlit 看板均已交付（只读、历史快照、非实时生产）；
+  下一步可做真实业务事件时间接入、把 lookup join 升级为维表流 temporal join、以及看板认证/告警/生产部署。

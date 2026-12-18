@@ -15,6 +15,11 @@
 | DWS / ADS 金额 | 实际 `DECIMAL(22,2)`；data_dictionary 已修正 |
 | Text2SQL 断言 | `check.py` 已实现唯一性检查；5 条断言与 README / 简历 / 解释文档一致 |
 | 调度 | 当前主调度为 DolphinScheduler（增量 → 质量校验，24 秒）；README 已同步 |
+| 实时事件时间 | `demo_db.ods_orders` 新增 `event_time DATETIME(3)`（确定性日内时间，同日口径不变）；DWD 携带；事件窗口读 DWD 的 event_time，95 天 watermark bootstrap + 0 元哨兵，90 天 / 931,323,579.76 / 与 ADS 逐日差异 0 |
+| DWD 维表 | DWD 作业内 JDBC lookup `rt_dw.ods_*`，补齐 category / region_name / age_group；120,322 行全部非空；AI 层不再 join 维表 |
+| AI 离线源 | 从 `warehouse_star` 切到 `warehouse_v2`，显式列投影统一 12 列；schema parity、52 个测试、真实 LLM 10/10 通过 |
+| AI 服务工程化 | 多 Key + 按 Key 限流 + JSONL 审计 + 可选自签 HTTPS；测试 22→52；报告 52 passed；限制仍是单进程/本地/自签 |
+| 交互式 BI | Streamlit 看板读 `dw_ads` / `rt_dw`；5/5 对账 PASS；90 天历史快照、非实时生产；窗口 DWS 读 event_time |
 
 > 下面 12-06 的条目是历史记录；其中“ODS 不分区”“DWD 只存 double”“DWS 年龄段只覆盖单日”等结论均已被当前状态取代。
 
