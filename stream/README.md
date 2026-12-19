@@ -191,7 +191,7 @@ DWD 直接消费 `dim_*_cdc` 维表流；重跑前确保维表 CDC 先完成任�
 
 1. **DWD**：`dwd_order_detail` 有 **120,322** 行（MySQL）；`SUM(amount)` = **931,323,579.76**；90 个日期。
    与离线 DWD 的 paid 明细行数 120,322 一致；DWD 已带 `category`、`region_name`、`age_group`、`event_time`，
-   四列均无空值。DWD Kafka topic 另含 1 条 0 元哨兵，共 120,323 条。
+   四列均无空值。干净重建后 DWD Kafka topic 另含 1 条 0 元哨兵，共 120,323 条；如果作业被取消/重启或主题被重放，Upsert 幂等会保证 DWD 表仍为 120,322 行，但 topic offset 会继续增长（12/19 故障恢复测试后为 240,645），以表行数和质量门为准。
 2. **DWS**：`dws_daily_gmv` 的 120,322 条 changelog 更新合并后是 90 个 `dt` 键，逐日 GMV 合计 931,323,579.76。
 3. **ADS**：print 输出的 changelog 形态是 `+I / -U / +U`；取每个 `dt` 最后一次 `+U/+I`，90 个日值求和
    = **931,323,579.76**。不要把中间更新行全部加总。
@@ -342,7 +342,7 @@ python3 -m venv /home/data/bi_env
 | 7 | 总 GMV 偏大 24 倍 | 取消重提 → 重新做全量快照 → topic 多份数据 | 删 topic，只重提一次 CDC，等快照完成后再跑 join |
 | 8 | `flink cancel` 报 cannot parse JobID | 手打的 ID 少了位（31 vs 32） | 用 `grep -o '[0-9a-f]\{32\}'` 自动抓 |
 | 9 | 分层时 upsert-kafka 源配 `scan.startup.mode` 报 Unsupported options | upsert-kafka 源固定从最早 offset 消费，不支持该配置 | 删掉该配置；重置时删 topic / 清 checkpoint |
-| 10 | 事件时间窗口最后一天不输出；或哨兵“发了”但 offset 没变 | 最大事件时间到 03-31，watermark 不越过最后窗口；重建脚本里 `docker exec` 少了 `-i`，管道 stdin 没接进 console producer | 向 DWD topic 追加 2026-07-15 的 0 元哨兵（命令必须用 `docker exec -i`）；确认 DWD topic offset 从 120,322 变 120,323；SQL 按 dt < 2026-04-01 过滤哨兵窗口 |
+| 10 | 事件时间窗口最后一天不输出；或哨兵“发了”但 offset 没变 | 最大事件时间到 03-31，watermark 不越过最后窗口；重建脚本里 `docker exec` 少了 `-i`，管道 stdin 没接进 console producer | 向 DWD topic 追加 2026-07-15 的 0 元哨兵（命令必须用 `docker exec -i`）；干净重建后确认 DWD topic offset 从 120,322 变 120,323；若发生过重放，以“本次 +1”和表行数为准；SQL 按 dt < 2026-04-01 过滤哨兵窗口 |
 | 11 | 手工 UPDATE 维表中文出现乱码 | docker 内 mysql 客户端默认连接字符集不是 utf8mb4，中文被按 latin1 写入，CDC 如实同步了乱码 | 运维 SQL 加 `--default-character-set=utf8mb4`；`load_dims.py` 和 JDBC sink 本身是 UTF-8 |
 
 ## 当前边界 / 下一步
