@@ -207,6 +207,17 @@ bash scripts/start_realtime.sh
 
 2026-12-19 实测：停掉 Flink 集群 + BI → 执行脚本 → 6 个作业 RUNNING、DWD/ADS/窗口 120,322/90/90、BI 200、质量门 34/34。
 
+### 维表变更后的 DWD 行更新 / 幂等验证
+
+12/19 对源维表做了一次可还原的改动：`demo_db.ods_products` 的 `product_id=1` 从 `服饰` 改成 `测试类`，等待约 2 个 checkpoint（约 8 秒）：
+
+- `rt_dw.ods_products` 和 Kafka 维表流同步为 `测试类`；
+- DWD 中 `product_id=1` 的 614 行全部更新为 `测试类`，DWD 总行数仍 **120,322**、GMV 仍 **931,323,579.76**；
+- 品类分布：`服饰` 24,010→23,396、`测试类` 0→614；ADS / 事件窗口仍 90 行且合计不变；
+- 质量门仍 **34/34**（说明 regular join 的维表变更重发已被 upsert 吸收，没有重复行）。
+
+之后把 `category` 还原为 `服饰`，约 8 秒后 DWD 的 614 行回到 `服饰`、`测试类` 0 行、品类分布恢复，质量门仍 **34/34**。DWD topic offset 因更新重发继续增长（约 541,105），同样以表行数/质量门为准。
+
 ## 对账与验证
 
 1. **DWD**：`dwd_order_detail` 有 **120,322** 行（MySQL）；`SUM(amount)` = **931,323,579.76**；90 个日期。
@@ -381,7 +392,8 @@ python3 -m venv /home/data/bi_env
   下一步可做真实业务事件时间接入、把 regular join 升级为 temporal join（需版本化维表）、
   以及看板认证/告警/生产部署。
 - **故障恢复边界**：12/19 已验证 VM 重启冷启动、DWD 作业取消/重启、DWS 与事件窗口作业取消/重启后，
-  表数据都保留、质量门 34/34；当前没有配置 checkpoint/savepoint，作业重启依赖 Kafka
-  consumer group offset + MySQL upsert 幂等，**窗口/聚合的内存状态不会恢复**；静态历史数据下结果表仍在，
-  新数据会从恢复点继续处理。若要“状态级恢复”（尤其有持续新数据时），需要给作业配置 checkpoint/savepoint，
-  并在重启时从 savepoint 恢复；这是下一步而不是已实现能力。
+  表数据都保留、质量门 34/34。SQL 里已配置 5s checkpoint（filesystem `file:///home/data/flink-checkpoints`），
+  当前 6 个作业都有完成的 checkpoint（DWD/DWS/窗口分别到 57/36/27）；但**手工取消后从 SQL 新提交的作业
+  不会自动读旧 checkpoint**（REST 显示 `restored=0`），本次测试的数据保留靠的是 Kafka consumer group
+  offset + MySQL upsert 幂等，**窗口/聚合内存状态没有恢复**。自动故障重启/从 savepoint 恢复不在本次已验证范围内；
+  若要有持续新数据和状态级恢复，需要用 savepoint 启动并实测。不要把“表还在”说成“checkpoint 状态级恢复”。
