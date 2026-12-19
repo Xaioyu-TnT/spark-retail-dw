@@ -106,6 +106,18 @@ def build_checks(cur):
         fmt_money(EXPECTED_GMV), fmt_money(source_gmv))
     add("源库", "paid 日期数", source_days == 90, "90", fmt_int(source_days))
 
+    # 源表事件时间（确定性日内时间回填）：90 天、0 空值、0 错日
+    cur.execute("""
+        SELECT COUNT(DISTINCT DATE(event_time)),
+               COALESCE(SUM(event_time IS NULL), 0),
+               COALESCE(SUM(DATE(event_time) <> order_date), 0)
+        FROM demo_db.ods_orders
+    """)
+    src_et_days, src_et_null, src_et_bad = cur.fetchone()
+    add("源库", "event_time 天数", src_et_days == 90, "90", fmt_int(src_et_days))
+    add("源库", "event_time 空值/错日行数", src_et_null == 0 and src_et_bad == 0,
+        "0 / 0", f"{fmt_int(src_et_null)} / {fmt_int(src_et_bad)}")
+
     # ---------- 实时 DWD ----------
     cur.execute("""
         SELECT COUNT(*), COUNT(DISTINCT order_id, item_id), COUNT(DISTINCT order_id),

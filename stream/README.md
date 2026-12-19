@@ -87,7 +87,7 @@ rt_dw.dws_daily_gmv_window（90 天；与连续聚合逐日差异 0）
 | `realtime_dashboard.py` | 实时 vs 离线日 GMV 对账 BI 看板（读两张 GMV 表并校验） |
 | `interactive_bi.py` | Streamlit + Plotly 交互式 BI（趋势/差值/品类/年龄/筛选/健康校验/降级） |
 | `requirements_bi.txt` / `BI_README.md` | 交互式 BI 的独立依赖与启动/口径/验证说明 |
-| `../scripts/realtime_quality_gate.py` | 实时链路自动质量门：源库 / DWD / ADS / 事件窗口 / 维表 CDC 共 32 项硬校验 |
+| `../scripts/realtime_quality_gate.py` | 实时链路自动质量门：源库 / DWD / ADS / 事件窗口 / 维表 CDC 共 34 项硬校验 |
 
 ## 环境
 
@@ -319,9 +319,9 @@ python3 -m venv /home/data/bi_env
 ~/sparkenv/bin/python scripts/realtime_quality_gate.py
 ```
 
-当前实测 **32/32 PASS**，退出码 0。覆盖：
+当前实测 **34/34 PASS**，退出码 0。覆盖：
 
-- 源库：orders 100,000、items 200,008、paid 明细 120,322、paid 订单 60,200、paid GMV 931,323,579.76、90 天
+- 源库：orders 100,000、items 200,008、paid 明细 120,322、paid 订单 60,200、paid GMV 931,323,579.76、90 天；源表 event_time 90 天、空值/错日 0
 - DWD：行数 / 主键去重 / 订单数 / GMV / 日期数；event_time 空值 / event_time 与 order_date 错日 / 维表字段（category、region_name、age_group）空值
 - ADS：90 行 / 90 天 / GMV；DWD↔ADS 日期集合与逐日 GMV 差异
 - 事件时间窗口：90 行 / 90 天 / GMV；窗口↔ADS 日期集合与逐日 GMV 差异

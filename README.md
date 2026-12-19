@@ -133,7 +133,7 @@ python jobs/dashboard.py
 │  └─ dashboard.py       看板出图
 ├─ scripts/
 │  ├─ run_daily.sh       旧 cron 调度入口（现由 DolphinScheduler 接管）
-│  └─ realtime_quality_gate.py  实时链路自动质量门（32 项）
+│  └─ realtime_quality_gate.py  实时链路自动质量门（34 项）
 ├─ stream/               实时链路：MySQL CDC → Kafka → Flink（见 stream/README.md）
 ├─ ai/                   自然语言取数层（Text2SQL，见 ai/README.md）
 ├─ docs/                 看板图、血缘图、项目复盘、数据质量与调度说明
@@ -244,7 +244,7 @@ DWS（按日）→ ADS。DWD 与 ADS 同时经 JDBC sink 落到 MySQL `rt_dw`。
 | 维表 CDC | `demo_db.ods_users/products/region` → Flink CDC → `rt_dw`：20,000 / 200 / 6 行 |
 | BI 对账 | 实时 vs 离线日 GMV 看板：90 天，最大日差 2.79e-08 元，0 天超阈值 |
 | 交互式 BI | Streamlit 看板读 `dw_ads` / `rt_dw`：90 天趋势、日差、品类/年龄、日期筛选、5 项健康校验与自动降级；只读、非实时生产 |
-| 自动质量门 | `scripts/realtime_quality_gate.py`：源库/DWD/ADS/事件窗口/维表 + event_time/DWD 维表字段共 32 项 | 32/32 PASS，退出码 0 |
+| 自动质量门 | `scripts/realtime_quality_gate.py`：源库/DWD/ADS/事件窗口/维表 + 源表/DWD event_time、DWD 维表字段共 34 项 | 34/34 PASS，退出码 0 |
 | 对账 | DWS / ADS / MySQL 源库逐日对比，最大浮点差 2.8e-08 |
 | 踩坑 | 11 条（MySQL 8.4 / 认证 / UTC / slot / checkpoint / 重复快照 / upsert-kafka / watermark / utf8mb4 等） |
 
