@@ -121,6 +121,18 @@ def build_checks(cur):
         fmt_money(EXPECTED_GMV), fmt_money(dwd_gmv))
     add("DWD", "日期数", dwd_days == 90, "90", fmt_int(dwd_days))
 
+    # 事件时间与 DWD 维表字段（event_time 来自源表补充的确定性日内时间；维表来自 Kafka dim_*_cdc）
+    cur.execute("""
+        SELECT SUM(event_time IS NULL),
+               SUM(DATE(event_time) <> order_date),
+               SUM(category IS NULL OR region_name IS NULL OR age_group IS NULL)
+        FROM rt_dw.dwd_order_detail
+    """)
+    et_null, et_bad, dims_null = cur.fetchone()
+    add("DWD", "event_time 空值行数", et_null == 0, "0", fmt_int(et_null))
+    add("DWD", "event_time 与 order_date 不一致行数", et_bad == 0, "0", fmt_int(et_bad))
+    add("DWD", "维表字段空值行数", dims_null == 0, "0", fmt_int(dims_null))
+
     # ---------- 实时 ADS ----------
     cur.execute("SELECT COUNT(*), COUNT(DISTINCT dt), ROUND(SUM(gmv), 2) FROM rt_dw.ads_daily_gmv")
     ads_rows, ads_days, ads_gmv = cur.fetchone()

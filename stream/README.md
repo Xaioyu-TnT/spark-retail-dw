@@ -87,7 +87,7 @@ rt_dw.dws_daily_gmv_window（90 天；与连续聚合逐日差异 0）
 | `realtime_dashboard.py` | 实时 vs 离线日 GMV 对账 BI 看板（读两张 GMV 表并校验） |
 | `interactive_bi.py` | Streamlit + Plotly 交互式 BI（趋势/差值/品类/年龄/筛选/健康校验/降级） |
 | `requirements_bi.txt` / `BI_README.md` | 交互式 BI 的独立依赖与启动/口径/验证说明 |
-| `../scripts/realtime_quality_gate.py` | 实时链路自动质量门：源库 / DWD / ADS / 事件窗口 / 维表 CDC 共 29 项硬校验 |
+| `../scripts/realtime_quality_gate.py` | 实时链路自动质量门：源库 / DWD / ADS / 事件窗口 / 维表 CDC 共 32 项硬校验 |
 
 ## 环境
 
@@ -319,10 +319,10 @@ python3 -m venv /home/data/bi_env
 ~/sparkenv/bin/python scripts/realtime_quality_gate.py
 ```
 
-当前实测 **29/29 PASS**，退出码 0。覆盖：
+当前实测 **32/32 PASS**，退出码 0。覆盖：
 
 - 源库：orders 100,000、items 200,008、paid 明细 120,322、paid 订单 60,200、paid GMV 931,323,579.76、90 天
-- DWD：行数 / 主键去重 / 订单数 / GMV / 日期数
+- DWD：行数 / 主键去重 / 订单数 / GMV / 日期数；event_time 空值 / event_time 与 order_date 错日 / 维表字段（category、region_name、age_group）空值
 - ADS：90 行 / 90 天 / GMV；DWD↔ADS 日期集合与逐日 GMV 差异
 - 事件时间窗口：90 行 / 90 天 / GMV；窗口↔ADS 日期集合与逐日 GMV 差异
 - 维表 CDC：20,000 / 200 / 6 行，源/目标内容指纹一致
@@ -342,7 +342,7 @@ python3 -m venv /home/data/bi_env
 | 7 | 总 GMV 偏大 24 倍 | 取消重提 → 重新做全量快照 → topic 多份数据 | 删 topic，只重提一次 CDC，等快照完成后再跑 join |
 | 8 | `flink cancel` 报 cannot parse JobID | 手打的 ID 少了位（31 vs 32） | 用 `grep -o '[0-9a-f]\{32\}'` 自动抓 |
 | 9 | 分层时 upsert-kafka 源配 `scan.startup.mode` 报 Unsupported options | upsert-kafka 源固定从最早 offset 消费，不支持该配置 | 删掉该配置；重置时删 topic / 清 checkpoint |
-| 10 | 事件时间窗口最后一天不输出 | 源数据最大事件时间到 03-31，watermark 不会超过最后窗口的结束时间 | 向 DWD topic 追加 2026-07-15 的 0 元哨兵推进 watermark；SQL 按 dt < 2026-04-01 过滤哨兵窗口 |
+| 10 | 事件时间窗口最后一天不输出；或哨兵“发了”但 offset 没变 | 最大事件时间到 03-31，watermark 不越过最后窗口；重建脚本里 `docker exec` 少了 `-i`，管道 stdin 没接进 console producer | 向 DWD topic 追加 2026-07-15 的 0 元哨兵（命令必须用 `docker exec -i`）；确认 DWD topic offset 从 120,322 变 120,323；SQL 按 dt < 2026-04-01 过滤哨兵窗口 |
 | 11 | 手工 UPDATE 维表中文出现乱码 | docker 内 mysql 客户端默认连接字符集不是 utf8mb4，中文被按 latin1 写入，CDC 如实同步了乱码 | 运维 SQL 加 `--default-character-set=utf8mb4`；`load_dims.py` 和 JDBC sink 本身是 UTF-8 |
 
 ## 当前边界 / 下一步
