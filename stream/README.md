@@ -187,6 +187,26 @@ done
 DWD 直接消费 `dim_*_cdc` 维表流；重跑前确保维表 CDC 先完成任务。TaskManager 需要 4GB 内存
 （`taskmanager.memory.process.size: 4096m`），1.7GB 下流式维表 regular join 会 OOM。
 
+## 冷启动/重启（一键脚本）
+
+VM 重启后 Flink 集群和 BI 不会自启；已有 topic 和 MySQL 数据还在时，不需要从零重建，直接补起服务和缺失的作业即可：
+
+```bash
+cd ~/spark-retail-dw
+bash scripts/start_realtime.sh
+```
+
+脚本做的事（幂等）：
+
+1. Flink 集群没起就 `start-cluster.sh`；BI 健康检查不是 200 就启动 Streamlit；
+2. 按顺序补缺失作业：dim CDC → CDC orders → CDC order_items → DWD → DWS/ADS → 事件窗口；
+3. 等 dim topic 到 20,000/200/6、ODS topic 到 100,000/200,008、DWD 表 120,322、ADS/窗口 90；窗口为 0 时会补发 2026-07-15 的 0 元哨兵（`docker exec -i`）；
+4. 最后检查 RUNNING 作业数 = 6 并跑质量门（34/34）。
+
+判重用 Flink REST `/jobs/overview`（RUNNING/RESTARTING/CREATED 都算已存在）；非交互 shell 里 `flink list` 的输出/管道偶尔不可靠，曾因此误起过重复 dim 作业，已改成 REST 并复测。脚本**不删 topic、不清表**；从零重建仍按上面的“跑起来”删 topic/group 后重来。
+
+2026-12-19 实测：停掉 Flink 集群 + BI → 执行脚本 → 6 个作业 RUNNING、DWD/ADS/窗口 120,322/90/90、BI 200、质量门 34/34。
+
 ## 对账与验证
 
 1. **DWD**：`dwd_order_detail` 有 **120,322** 行（MySQL）；`SUM(amount)` = **931,323,579.76**；90 个日期。

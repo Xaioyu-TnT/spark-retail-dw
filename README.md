@@ -69,7 +69,7 @@ Kafka DWD（dwd_order_detail，upsert-kafka）
 血缘图见 `docs/lineage.png`，完整项目复盘见 `docs/项目复盘.docx`；
 完整图文讲解见 [`项目完整解释（12/18 更新版）`](docs/项目完整解释-离线数仓+实时数仓+Text2SQL-1218.docx)
 （PDF：[同文件](docs/项目完整解释-离线数仓+实时数仓+Text2SQL-1218.pdf)）。
-实时链路的启动命令、11 个坑和验证结果见 [`stream/README.md`](stream/README.md)。
+实时链路的启动命令、11 个坑和验证结果见 [`stream/README.md`](stream/README.md)；VM 重启后的冷启动/重启可直接跑 `bash scripts/start_realtime.sh`（幂等，保留已有 topic/数据）。
 
 AI 取数层：
 
@@ -248,7 +248,7 @@ DWS（按日）→ ADS。DWD 与 ADS 同时经 JDBC sink 落到 MySQL `rt_dw`。
 | 对账 | DWS / ADS / MySQL 源库逐日对比，最大浮点差 2.8e-08 |
 | 踩坑 | 11 条（MySQL 8.4 / 认证 / UTC / slot / checkpoint / 重复快照 / upsert-kafka / watermark / utf8mb4 等） |
 
-启动步骤、文件说明、验证结果见 [`stream/README.md`](stream/README.md)；分层 SQL、维表 CDC、
+启动步骤、文件说明、验证结果见 [`stream/README.md`](stream/README.md)；VM 重启后先跑 `bash scripts/start_realtime.sh` 补起 Flink/BI/缺失作业（保留已有数据，不删 topic/表）；分层 SQL、维表 CDC、
 事件时间窗口与实时 BI 脚本在 `stream/` 目录下，源库 DDL、实时 MySQL DDL 与复核 SQL 也放在那里。
 交互式 BI（Streamlit + Plotly）在 `stream/interactive_bi.py`，读离线 `dw_ads` 与实时 `rt_dw`，
 提供 90 天趋势、日差、品类/年龄、日期筛选、健康校验与自动降级；说明见
