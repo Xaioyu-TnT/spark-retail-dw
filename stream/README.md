@@ -401,4 +401,4 @@ python3 -m venv /home/data/bi_env
   重新提交 → 新作业 REST 显示 **`restored=1`**，恢复后均 **6 作业、DWD/ADS/窗口 120,322/90/90、质量门 34/34、BI 200**：
   - 窗口：`savepoint-b1d25e-98d9b60bb701`；DWS：`savepoint-e40b2d-d922ad80695b`；DWD：`savepoint-12e27a-2072c6800598`。
   - DWD 恢复后出现过 **1 次瞬态 checkpoint 失败**（`failed=1`），随后连续 checkpoint 成功、Flink root exception 为空，作业保持 RUNNING；这不是“无失败”的完美记录，但数据/质量门/作业状态正常。
-  - **自动故障重启**（不手工 stop、靠 Flink restart strategy 从 checkpoint 恢复）仍未单独验证；手工取消后不带 savepoint 重新提交仍是 `restored=0`，不能和 savepoint 恢复混为一谈。
+- **自动故障重启（TaskManager 被杀）已实测**：kill 掉唯一 TaskManager → 6 个作业进入 RESTARTING/FINISHED；用 `taskmanager.sh start` 拉起新 TM 后约 10 秒 6 个作业自动恢复 RUNNING。REST 显示各作业 `restored>0`（窗口 7、DWD 7、DWS 7、dim 18、CDC orders/items 6），DWD/DWS/CDC items 各有少量瞬态 checkpoint 失败（分别 2/1/1），后续 checkpoint 继续完成；表仍 120,322/90/90、质量门 34/34、BI 200。即：**自动故障重启可以从 checkpoint 恢复，但不是“零失败”**；手工取消后不带 savepoint 重新提交仍是 `restored=0`，不能和自动/savepoint 恢复混为一谈。
