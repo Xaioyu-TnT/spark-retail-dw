@@ -211,7 +211,7 @@ bash scripts/start_realtime.sh
 
 1. **DWD**：`dwd_order_detail` 有 **120,322** 行（MySQL）；`SUM(amount)` = **931,323,579.76**；90 个日期。
    与离线 DWD 的 paid 明细行数 120,322 一致；DWD 已带 `category`、`region_name`、`age_group`、`event_time`，
-   四列均无空值。干净重建后 DWD Kafka topic 另含 1 条 0 元哨兵，共 120,323 条；如果作业被取消/重启或主题被重放，Upsert 幂等会保证 DWD 表仍为 120,322 行，但 topic offset 会继续增长（12/19 故障恢复测试后为 240,645），以表行数和质量门为准。
+   四列均无空值。干净重建后 DWD Kafka topic 另含 1 条 0 元哨兵，共 120,323 条；如果作业被取消/重启或主题被重放，Upsert 幂等会保证 DWD 表仍为 120,322 行，但 topic offset 会继续增长（12/19 多次重启/故障恢复后已到 536,835；DWD 单次取消重启测试后为 240,645），以表行数和质量门为准。
 2. **DWS**：`dws_daily_gmv` 的 120,322 条 changelog 更新合并后是 90 个 `dt` 键，逐日 GMV 合计 931,323,579.76。
 3. **ADS**：print 输出的 changelog 形态是 `+I / -U / +U`；取每个 `dt` 最后一次 `+U/+I`，90 个日值求和
    = **931,323,579.76**。不要把中间更新行全部加总。
