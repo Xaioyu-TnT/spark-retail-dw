@@ -393,7 +393,11 @@ python3 -m venv /home/data/bi_env
   以及看板认证/告警/生产部署。
 - **故障恢复边界**：12/19 已验证 VM 重启冷启动、DWD 作业取消/重启、DWS 与事件窗口作业取消/重启后，
   表数据都保留、质量门 34/34。SQL 里已配置 5s checkpoint（filesystem `file:///home/data/flink-checkpoints`），
-  当前 6 个作业都有完成的 checkpoint（DWD/DWS/窗口分别到 57/36/27）；但**手工取消后从 SQL 新提交的作业
-  不会自动读旧 checkpoint**（REST 显示 `restored=0`），本次测试的数据保留靠的是 Kafka consumer group
-  offset + MySQL upsert 幂等，**窗口/聚合内存状态没有恢复**。自动故障重启/从 savepoint 恢复不在本次已验证范围内；
-  若要有持续新数据和状态级恢复，需要用 savepoint 启动并实测。不要把“表还在”说成“checkpoint 状态级恢复”。
+  当前 6 个作业都有完成的 checkpoint；但**手工取消后从 SQL 新提交的作业不会自动读旧 checkpoint**
+  （REST 显示 `restored=0`），此时数据保留靠的是 Kafka consumer group offset + MySQL upsert 幂等，
+  窗口/聚合内存状态没有恢复。
+- **savepoint 状态级恢复（窗口作业已实测）**：`flink stop --savepointPath file:///home/data/flink-savepoints <window-job-id>`
+  → 在窗口 SQL 前加 `SET 'execution.savepoint.path' = 'file:///home/data/flink-savepoints/savepoint-...';`
+  重新提交 → 新窗口作业 REST 显示 **`restored=1`**、6 作业、窗口 90 行、质量门 34/34、BI 200。
+  DWD/DWS 未做 savepoint 恢复验证（DWS 手工重启时 `restored=0`）；**自动故障重启**也未单独验证，
+  不能把窗口的 savepoint 恢复结论外推到所有作业。
