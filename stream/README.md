@@ -396,8 +396,9 @@ python3 -m venv /home/data/bi_env
   当前 6 个作业都有完成的 checkpoint；但**手工取消后从 SQL 新提交的作业不会自动读旧 checkpoint**
   （REST 显示 `restored=0`），此时数据保留靠的是 Kafka consumer group offset + MySQL upsert 幂等，
   窗口/聚合内存状态没有恢复。
-- **savepoint 状态级恢复（窗口作业已实测）**：`flink stop --savepointPath file:///home/data/flink-savepoints <window-job-id>`
-  → 在窗口 SQL 前加 `SET 'execution.savepoint.path' = 'file:///home/data/flink-savepoints/savepoint-...';`
-  重新提交 → 新窗口作业 REST 显示 **`restored=1`**、6 作业、窗口 90 行、质量门 34/34、BI 200。
-  DWD/DWS 未做 savepoint 恢复验证（DWS 手工重启时 `restored=0`）；**自动故障重启**也未单独验证，
-  不能把窗口的 savepoint 恢复结论外推到所有作业。
+- **savepoint 状态级恢复（窗口 / DWS / DWD 均已实测）**：`flink stop --savepointPath file:///home/data/flink-savepoints <job-id>`
+  → 在对应 SQL 前加 `SET 'execution.savepoint.path' = 'file:///home/data/flink-savepoints/savepoint-...';`
+  重新提交 → 新作业 REST 显示 **`restored=1`**，恢复后均 **6 作业、DWD/ADS/窗口 120,322/90/90、质量门 34/34、BI 200**：
+  - 窗口：`savepoint-b1d25e-98d9b60bb701`；DWS：`savepoint-e40b2d-d922ad80695b`；DWD：`savepoint-12e27a-2072c6800598`。
+  - DWD 恢复后出现过 **1 次瞬态 checkpoint 失败**（`failed=1`），随后连续 checkpoint 成功、Flink root exception 为空，作业保持 RUNNING；这不是“无失败”的完美记录，但数据/质量门/作业状态正常。
+  - **自动故障重启**（不手工 stop、靠 Flink restart strategy 从 checkpoint 恢复）仍未单独验证；手工取消后不带 savepoint 重新提交仍是 `restored=0`，不能和 savepoint 恢复混为一谈。
