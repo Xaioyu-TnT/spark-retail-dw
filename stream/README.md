@@ -380,3 +380,8 @@ python3 -m venv /home/data/bi_env
 - 实时 vs 离线的静态对账看板 + 交互式 Streamlit 看板均已交付（只读、历史快照、非实时生产）；
   下一步可做真实业务事件时间接入、把 regular join 升级为 temporal join（需版本化维表）、
   以及看板认证/告警/生产部署。
+- **故障恢复边界**：12/19 已验证 VM 重启冷启动、DWD 作业取消/重启、DWS 与事件窗口作业取消/重启后，
+  表数据都保留、质量门 34/34；当前没有配置 checkpoint/savepoint，作业重启依赖 Kafka
+  consumer group offset + MySQL upsert 幂等，**窗口/聚合的内存状态不会恢复**；静态历史数据下结果表仍在，
+  新数据会从恢复点继续处理。若要“状态级恢复”（尤其有持续新数据时），需要给作业配置 checkpoint/savepoint，
+  并在重启时从 savepoint 恢复；这是下一步而不是已实现能力。
