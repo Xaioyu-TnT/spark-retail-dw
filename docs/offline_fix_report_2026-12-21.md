@@ -43,11 +43,14 @@
 故障注入结果：7 类故障，7 类被断言拦截
 报告：docs/quality_report.md
 
-# 调度入口
+# 调度入口（仓库脚本，DW_APP_DIR 指向 repo）
 wf_run_incr.sh 2026-01-15 -> RC=0
 run_quality.sh -> RC=0
 run_daily.sh 2026-01-15 -> VALID_RC=0
 run_daily.sh 2030-01-01 -> INVALID_RC=1（跳过质量校验）
+# 部署路径（/home/data/bigdata/jobs，DS 任务实际引用的路径）
+bash /home/data/bigdata/jobs/wf_run_incr.sh 2026-01-15 -> 完成，6.7 秒
+bash /home/data/bigdata/jobs/run_quality.sh -> 5/5 PASS
 
 # 倾斜
 两阶段结果与直接聚合不一致的用户数：0

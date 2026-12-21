@@ -98,7 +98,9 @@ cron:    0 0 2 * * ? *      每天 02:00
 
 > 12/21 修复时 VM 上的 DolphinScheduler 容器是 Exited 状态，**没有重启 DS 容器重跑工作流**；
 > 本轮验证的是工作流实际调用的两个入口脚本（rc=0）和兜底 `run_daily.sh` 的成功/失败路径。
-> 因此 `#2 SUCCESS` 保留为历史调度证据，不冒充 12/21 重新跑过 DS。
+> 新代码已同步到 `/home/data/bigdata/jobs/`（DS 任务引用的部署路径），直接执行部署路径的
+> `wf_run_incr.sh` 和 `run_quality.sh` 均 rc=0；`#2 SUCCESS` 保留为 12/18 历史调度证据，
+> 不冒充 12/21 重新跑过 DS。
 
 实例 #2 的质量校验日志：
 
