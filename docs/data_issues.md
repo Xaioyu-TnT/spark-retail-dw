@@ -3,6 +3,31 @@
 > 记录项目中发现的数据 / 文档问题，以及处理到哪一步。
 > 刻意区分「已修复」与「根因未修」——补数据不等于修流程。
 
+## 2026-12-21 · 离线数仓加固
+
+针对 12/18 检查中离线数仓的遗留项做了代码和文档修复，详细证据见
+[`docs/offline_fix_report_2026-12-21.md`](offline_fix_report_2026-12-21.md)。
+
+| 项 | 处理 |
+|---|---|
+| 质量门 | 完整性改为 5 张 ODS 表分别对源 CSV；有效性补 NULL/非 paid/数量/单价检查；时效性的源日期来自源 `orders.csv`，并检查分区目录；断言抽到 `quality_checks.py` |
+| 故障注入 | 改为直接调用质量门同一组函数；新增空值注入；7/7 捕获、正常 5/5 PASS |
+| 增量 | 目标日期不存在即失败；维度表用 `_dim_manifest.json` 的 SHA-256 快照复用/刷新；缺失维度自动建立；事实 CSV 仍需全扫这一边界保留 |
+| GMV | 全量 ETL 打印 DWD/ADS 总额并断言 931,323,579.76；`chk_v2.py` 也核对 DWD/ADS 合计 |
+| 倾斜实验 | 补了完整的两阶段 COUNT，核对与直接聚合一致；`timed_write` 实际调用；91.2%→37.0% 明确是分区行数占比，不是耗时降幅 |
+| 文档/注释 | `gen_data.py`、`etl_incr.py`、ADS 分区、README 统计口径、零售分支“合成数据”标签已修正 |
+| 调度 | 仓库补 `scripts/wf_run_incr.sh`、`run_quality.sh`；`run_daily.sh` 现在会跑质量校验并传递失败码；12/21 直接脚本验证通过，DS 容器本轮未重启 |
+| 基础设施 | MySQL/MinIO 镜像固定版本、Compose 健康检查、MinIO 改为可选 profile、`.env.example`；MySQL 连接支持 `MYSQL_*`；新增演示级备份脚本；MinIO 未被主链路调用、演示密码和缺监控等边界保留 |
+
+**验证结果（2026-12-21，VM）**：全量 ETL 18.5 秒，DWD GMV = ADS 日表 GMV = 931,323,579.76；
+增量 2026-01-15 7.4 秒、维度复用、目标日期校验通过，非法日期 rc=1；质量门 5/5；
+故障注入 7/7；倾斜实验 91.2%→37.0%、两阶段结果不一致用户 0；脚本入口 rc=0；
+Compose 配置可解析、MySQL/MinIO 健康命令通过；备份脚本成功。
+
+**仍保留的边界**：事实 CSV 不能按日期做文件裁剪；动态覆盖只保护本次写入分区；
+RFM 仍是固定阈值简化版、F 未参与分群；零售分支是合成数据；MySQL 默认演示密码、
+初始化后改 env 不自动改库密码；无 K8s/Prometheus 生产监控；DS 本轮没有重跑工作流。
+
 ## 2026-12-18 · 当前状态复核
 
 以下为最近一次复核结果，旧的 12-06 记录保留在下面作为过程：
@@ -14,7 +39,7 @@
 | DWD `amount` | 实际 `DECIMAL(12,2)`；`age_group` 已在 DWD 中；data_dictionary 已修正 |
 | DWS / ADS 金额 | 实际 `DECIMAL(22,2)`；data_dictionary 已修正 |
 | Text2SQL 断言 | `check.py` 已实现唯一性检查；5 条断言与 README / 简历 / 解释文档一致 |
-| 调度 | 当前主调度为 DolphinScheduler（增量 → 质量校验，24 秒）；README 已同步 |
+| 调度 | 12/18 时为 DolphinScheduler（增量 → 质量校验，历史 24 秒）；12/21 已补仓库入口脚本并直接验证，DS 容器本轮未重启（见 12/21 段） |
 | 实时事件时间 | `demo_db.ods_orders` 新增 `event_time DATETIME(3)`（确定性日内时间，同日口径不变）；DWD 携带；事件窗口读 DWD 的 event_time，95 天 watermark bootstrap + 0 元哨兵，90 天 / 931,323,579.76 / 与 ADS 逐日差异 0 |
 | DWD 维表 | DWD 直接消费 Kafka 维表流 `dim_users_cdc / dim_products_cdc / dim_region_cdc`（regular join，非 temporal），补齐 category / region_name / age_group；120,322 行全部非空；AI 层不再 join 维表；TM 需 4096m（1728m 会 OOM） |
 | AI 离线源 | 从 `warehouse_star` 切到 `warehouse_v2`，显式列投影统一 12 列；schema parity、52 个测试、真实 LLM 10/10 通过 |

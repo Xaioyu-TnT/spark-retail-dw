@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""生成「真实分布」的零售交易数据，字段与 UCI Online Retail 完全一致
+"""生成「UCI Online Retail schema 同分布」的合成零售数据（不是 UCI 原始文件）
 
 为什么这么做：
     公开数据集 UCI Online Retail 从本机下载受服务器限速影响（约 10KB/s 且不支持断点续传），
-    30 分钟未拿到完整包。因此改用同 schema 的合成数据，用幂律分布模拟真实的
-    「少数商品/少数客户贡献大部分销售额」的长尾结构、周末与年末高峰、退货与缺客户字段，
-    ETL 代码无需修改即可切换到真实文件。
+    30 分钟未拿到完整包。因此改用同 schema 的合成数据，用幂律分布模拟
+    「少数商品/少数客户贡献大部分销售额」的长尾结构、周末与年末高峰、退货与缺客户字段；
+    该数据只供 RFM 辅助分析，不能当作真实 UCI 数据或真实市场结论。
 
 输出：~/bigdata/jobs/raw_real/online_retail.csv
 字段：InvoiceNo, StockCode, Description, Quantity, InvoiceDate, UnitPrice, CustomerID, Country

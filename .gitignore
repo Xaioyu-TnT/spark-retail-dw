@@ -13,8 +13,10 @@ warehouse_v2/
 warehouse_star/
 warehouse_real/
 minio-data/
+mysql-data/
 logs/
 *.log
+.env
 
 # 系统
 .DS_Store

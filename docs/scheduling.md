@@ -25,6 +25,9 @@
 **为什么任务要回连宿主机**：DS 容器里只有 JDK 8 + bash + curl，没有 python3 和 pyspark；
 ETL 与校验脚本都在宿主机的 venv 里。生产上也是同样的模式——调度器只负责触发，计算在计算节点上跑。
 
+仓库源脚本在 `scripts/`：`wf_run_incr.sh`、`run_quality.sh`、`run_daily.sh`；VM 上为了兼容已有 DS 任务，
+部署副本放在 `/home/data/bigdata/jobs/`。本次修复把这三个入口补进仓库并实测。
+
 ## 2. 关键配置
 
 ### 2.1 SSH 数据源
@@ -65,12 +68,15 @@ EOF
 
 两个 SHELL 节点，串行依赖：
 
-| 节点 | 脚本（一行） | 作用 | 耗时 |
-|---|---|---|---|
-| `run_incr` | `ssh host 'bash /home/data/bigdata/jobs/wf_run_incr.sh'` | 激活 venv 跑 Spark 增量 | 14 秒 |
-| `check_quality` | `ssh host 'bash /home/data/bigdata/jobs/run_quality.sh'` | 5 条断言，失败退出码 1 | 9 秒 |
+| 节点 | 脚本（一行） | 仓库源文件 | 作用 | 耗时 |
+|---|---|---|---|---|
+| `run_incr` | `ssh host 'bash /home/data/bigdata/jobs/wf_run_incr.sh'` | `scripts/wf_run_incr.sh` | 激活 venv 跑 Spark 增量 | 14 秒（12/18 历史） |
+| `check_quality` | `ssh host 'bash /home/data/bigdata/jobs/run_quality.sh'` | `scripts/run_quality.sh` | 5 条断言，失败退出码 1 | 9 秒（12/18 历史） |
 
 依赖关系：`run_incr ──▶ check_quality`（上游成功才执行下游）。
+
+`scripts/run_daily.sh` 是没有 DS 时的 cron/手动兜底：先跑增量，再跑质量校验；任一步失败以非 0 退出。
+12/21 在 VM 上直接验证：正常日期走 ETL+质量 rc=0；非法目标日期 rc=1 且跳过质量校验。
 
 ### 2.4 定时
 
@@ -88,7 +94,11 @@ cron:    0 0 2 * * ? *      每天 02:00
 | 实例 | 结果 | 说明 |
 |---|---|---|
 | #1 | FAILURE（1 秒，exit 127） | 脚本被折成两行，`data@172.17.0.1` 被当成命令 |
-| #2 | **SUCCESS（24 秒）** | `run_incr` 14s + `check_quality` 9s，两个任务退出码均为 0 |
+| #2 | **SUCCESS（24 秒）** | `run_incr` 14s + `check_quality` 9s，两个任务退出码均为 0（12/18 历史实例） |
+
+> 12/21 修复时 VM 上的 DolphinScheduler 容器是 Exited 状态，**没有重启 DS 容器重跑工作流**；
+> 本轮验证的是工作流实际调用的两个入口脚本（rc=0）和兜底 `run_daily.sh` 的成功/失败路径。
+> 因此 `#2 SUCCESS` 保留为历史调度证据，不冒充 12/21 重新跑过 DS。
 
 实例 #2 的质量校验日志：
 

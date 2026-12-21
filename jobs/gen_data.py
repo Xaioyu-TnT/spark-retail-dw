@@ -31,7 +31,7 @@ with open(f"{OUT}/products.csv", "w", newline="", encoding="utf-8") as f:
         prices[i] = p
         w.writerow([i, f"product_{i}", random.choice(cats), p])
 
-# ---- 事实表：订单 10 万 + 明细 30 万 ----
+# ---- 事实表：订单 10 万 + 明细约 20 万（每单 1–3 行；seed=42 实测 200,008 行） ----
 with open(f"{OUT}/orders.csv", "w", newline="", encoding="utf-8") as f, \
      open(f"{OUT}/order_items.csv", "w", newline="", encoding="utf-8") as g:
     wo = csv.writer(f)

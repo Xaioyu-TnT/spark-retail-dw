@@ -1,10 +1,17 @@
 # -*- coding: utf-8 -*-
 """把数仓 ADS/DWS 结果导出到 MySQL，供 BI 工具（Metabase）取数"""
+import os
+from urllib.parse import quote_plus
+
 from pyspark.sql import SparkSession
 import pandas as pd
 from sqlalchemy import create_engine, text
 
-MYSQL = "mysql+pymysql://root:123456@127.0.0.1:3306"
+MYSQL_HOST = os.getenv("MYSQL_HOST", "127.0.0.1")
+MYSQL_PORT = os.getenv("MYSQL_PORT", "3306")
+MYSQL_USER = os.getenv("MYSQL_USER", "root")
+MYSQL_PASSWORD = quote_plus(os.getenv("MYSQL_PASSWORD", "123456"))
+MYSQL = f"mysql+pymysql://{MYSQL_USER}:{MYSQL_PASSWORD}@{MYSQL_HOST}:{MYSQL_PORT}"
 DB = "dw_ads"
 V2 = "/home/data/bigdata/jobs/warehouse_v2"
 REAL = "/home/data/bigdata/jobs/warehouse_real"

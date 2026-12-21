@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
-"""真实数据集 ETL：UCI Online Retail（英国零售商 2010-12 ~ 2011-12 交易明细）
-数据规模：约 54 万行、8 个字段
-加工链路：xlsx -> CSV(ODS) -> 清洗(DWD) -> 汇总(DWS) -> 报表(ADS)
+"""UCI Online Retail schema 同分布合成数据的零售分支 ETL（非 UCI 原始文件）。
+
+文件头的 2010-12 ~ 2011-12 文献区间只是 UCI schema/历史文案，本文件日期是 18 个月模拟区间。
+数据规模：约 54.8 万行、8 个字段；清洗后约 52.96 万行。
+该分支只用于 RFM，与主线 90 天电商数仓的 120,322 行没有数量关系。
+加工链路：CSV(ODS) -> 清洗(DWD) -> 汇总(DWS) -> 报表(ADS)
 """
 from pyspark.sql import SparkSession, functions as F
 import os, glob, time

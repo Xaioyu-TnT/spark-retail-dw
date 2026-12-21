@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """数据看板：从 MySQL 读取 ADS 结果，用 matplotlib 画成六宫格"""
 import os
+from urllib.parse import quote_plus
+
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
@@ -22,8 +24,14 @@ LIGHT = "#C2DADA"
 GREY = "#8A9A9A"
 BG = "#FFFFFF"
 
-engine = create_engine("mysql+pymysql://root:123456@127.0.0.1:3306/dw_ads?charset=utf8mb4",
-                       future=True)
+MYSQL_HOST = os.getenv("MYSQL_HOST", "127.0.0.1")
+MYSQL_PORT = os.getenv("MYSQL_PORT", "3306")
+MYSQL_USER = os.getenv("MYSQL_USER", "root")
+MYSQL_PASSWORD = quote_plus(os.getenv("MYSQL_PASSWORD", "123456"))
+engine = create_engine(
+    f"mysql+pymysql://{MYSQL_USER}:{MYSQL_PASSWORD}@{MYSQL_HOST}:{MYSQL_PORT}/dw_ads?charset=utf8mb4",
+    future=True,
+)
 NUM_COLS = {"gmv", "order_cnt", "uv", "qty", "revenue", "ratio_pct", "users",
             "monetary", "frequency", "recency"}
 
@@ -158,7 +166,7 @@ ax.set_title("RFM 客户分群　·　按营收占比", fontsize=12, fontweight=
              color=DARK, loc="left", pad=10)
 
 fig.text(0.055, 0.022, "说明：订单数仓为 90 天模拟数据（10 万订单 / 12 万明细）；"
-                       "零售数仓为 18 个月真实分布数据（54.8 万行，含取消单与空客户号）",
+                       "零售数仓为 18 个月 UCI schema 同分布合成数据（54.8 万行，含取消单与空客户号）",
          fontsize=8.4, color=GREY)
 
 out = "/home/data/bigdata/jobs/dashboard.png"

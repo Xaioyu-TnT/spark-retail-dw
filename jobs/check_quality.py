@@ -1,29 +1,38 @@
 # -*- coding: utf-8 -*-
-"""数据质量校验：在 ETL 之后跑一遍，任一条失败就以非 0 退出，让调度阻断下游
+"""数据质量校验：在 ETL 之后跑一遍，任一条失败就以非 0 退出，让调度阻断下游。
 
-五条断言（对应面试常问的「你怎么保证数据是对的」）：
-    1) 完整性：ODS 行数 = 源 CSV 行数（不含表头）
+五条断言：
+    1) 完整性：5 张 ODS 表行数分别等于对应源 CSV 行数
     2) 唯一性：DWD 的 order_id + item_id 组合不重复
-    3) 有效性：DWD 金额 > 0，且金额 = 数量 × 单价（误差 < 0.01）
-    4) 时效性：分区数 = 预期天数，且每个分区非空
-    5) 一致性：DWD 总行数与上一轮基线一致（允许 ±1%，应对源数据小波动）
+    3) 有效性：DWD 无空值、仅 paid、数量/单价/金额 > 0，且金额 = 数量 × 单价
+    4) 时效性：DWD 日期集合覆盖源 orders.csv 的日期集合，分区目录存在且非空
+    5) 一致性：DWD 总行数与基线偏差 ≤ 1%
 
 用法：
     python jobs/check_quality.py
     echo $?          # 0 = 全部通过，1 = 有失败项
 """
-import glob
 import os
 import sys
 import time
-from pyspark.sql import SparkSession, functions as F
 
-BASE = "/home/data/bigdata/jobs"
+from pyspark.sql import SparkSession
+
+from quality_checks import (
+    read_orders_dates,
+    read_source_counts,
+    validate_completeness,
+    validate_consistency,
+    validate_timeliness,
+    validate_uniqueness,
+    validate_validity,
+)
+
+BASE = os.environ.get("DW_BASE", "/home/data/bigdata/jobs")
 WH = f"{BASE}/warehouse_v2"
 RAW = f"{BASE}/raw"
 
-expected_days = len(glob.glob(f"{WH}/dwd_order_detail/order_date=*"))
-baseline_rows = int(os.environ.get("BASELINE_ROWS", 120322))   # 可用环境变量覆盖
+baseline_rows = int(os.environ.get("BASELINE_ROWS", 120322))
 tolerance = float(os.environ.get("TOLERANCE", 0.01))
 
 spark = (SparkSession.builder.appName("check_quality")
@@ -41,41 +50,31 @@ def check(name, passed, detail):
 
 
 t0 = time.time()
+print("[INFO] 预期日期从源 orders.csv 读取，不用 DWD 自身反推。")
+expected_dates = read_orders_dates(spark, RAW)
+source_counts = read_source_counts(RAW)
+print(f"[INFO] 源日期 {len(expected_dates)} 天；源表行数 {source_counts}")
 
 # ---------- 1) 完整性 ----------
-with open(f"{RAW}/orders.csv", "r", encoding="utf-8", errors="ignore") as fh:
-    src_rows = sum(1 for _ in fh) - 1        # 扣掉表头
-ods_rows = spark.read.parquet(f"{WH}/ods_orders").count()
-check("完整性", ods_rows == src_rows,
-      f"ODS {ods_rows:,} 行 vs 源文件 {src_rows:,} 行")
+ods_counts = {}
+for name, table in (("orders", "ods_orders"), ("order_items", "ods_order_items"),
+                    ("users", "ods_users"), ("products", "ods_products"), ("region", "ods_region")):
+    ods_counts[name] = spark.read.parquet(f"{WH}/{table}").count()
+check("完整性", *validate_completeness(ods_counts, source_counts))
 
 # ---------- 2) 唯一性 ----------
 dwd = spark.read.parquet(f"{WH}/dwd_order_detail")
 total = dwd.count()
-distinct = dwd.select("order_id", "item_id").distinct().count()
-check("唯一性", total == distinct,
-      f"总行数 {total:,} vs 主键去重 {distinct:,}（重复 {total - distinct}）")
+check("唯一性", *validate_uniqueness(dwd))
 
 # ---------- 3) 有效性 ----------
-bad_amount = dwd.filter(F.col("amount") <= 0).count()
-bad_calc = dwd.filter(
-    F.abs(F.col("amount") - F.round(F.col("quantity") * F.col("unit_price"), 2)) > 0.01
-).count()
-check("有效性", bad_amount == 0 and bad_calc == 0,
-      f"金额<=0 共 {bad_amount} 行；金额与 数量×单价 不一致 {bad_calc} 行")
+check("有效性", *validate_validity(dwd))
 
-# ---------- 4) 时效性（分区完整且非空） ----------
-per_day = (dwd.groupBy("order_date").count()
-           .agg(F.min("count").alias("min_cnt"), F.max("count").alias("max_cnt"))
-           .collect()[0])
-empty_days = dwd.groupBy("order_date").count().filter(F.col("count") == 0).count()
-check("时效性", empty_days == 0,
-      f"分区 {expected_days} 个，单日行数 {per_day['min_cnt']}~{per_day['max_cnt']}，空分区 {empty_days} 个")
+# ---------- 4) 时效性（预期日期 + 分区目录） ----------
+check("时效性", *validate_timeliness(dwd, expected_dates, f"{WH}/dwd_order_detail"))
 
 # ---------- 5) 一致性 ----------
-diff = abs(total - baseline_rows) / baseline_rows
-check("一致性", diff <= tolerance,
-      f"总行数 {total:,} vs 基线 {baseline_rows:,}（偏差 {diff * 100:.2f}%，阈值 {tolerance * 100:.0f}%）")
+check("一致性", *validate_consistency(total, baseline_rows, tolerance))
 
 spark.stop()
 
